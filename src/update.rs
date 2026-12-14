@@ -94,23 +94,50 @@ pub fn parse_ver(s: &str) -> Option<(u64, u64, u64)> {
     Some((a, b, c))
 }
 
-/// 从说明文本里挑出 32 位十六进制串当作 MD5（前后不接其它十六进制字符）。
-pub fn find_md5(text: &str) -> Option<String> {
+/// 文本里所有 32 位十六进制串（小写），按出现顺序。
+/// 必须整段恰好 32 位，40 位 commit sha 或更长的十六进制串不会被误判。
+pub fn find_md5s(text: &str) -> Vec<String> {
     let b = text.as_bytes();
     let hex = |x: u8| x.is_ascii_hexdigit();
+    let mut out = Vec::new();
     let mut i = 0;
-    while i + 32 <= b.len() {
-        if hex(b[i]) && (i == 0 || !hex(b[i - 1])) {
-            let run = b[i..].iter().take_while(|x| hex(**x)).count();
-            if run == 32 {
-                return Some(text[i..i + 32].to_ascii_lowercase());
-            }
-            i += run.max(1);
-        } else {
+    while i < b.len() {
+        if !hex(b[i]) {
             i += 1;
+            continue;
+        }
+        let run = b[i..].iter().take_while(|x| hex(**x)).count();
+        if run == 32 {
+            out.push(text[i..i + 32].to_ascii_lowercase());
+        }
+        i += run;
+    }
+    out
+}
+
+/// 从说明文本里挑出第一个 32 位十六进制串当作 MD5。
+pub fn find_md5(text: &str) -> Option<String> {
+    find_md5s(text).into_iter().next()
+}
+
+/// 说明里可能同时出现多个 32 位串（例如「验证」段落引用了旧版本的 MD5）。
+/// 取值优先级：与附件名同一行的 → 带 `.exe` 的行 → 整篇最后一个。
+pub fn pick_asset_md5(notes: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.trim().to_ascii_lowercase();
+    let (mut same, mut on_exe) = (None, None);
+    for line in notes.lines() {
+        let lower = line.to_ascii_lowercase();
+        let last = match find_md5s(&lower).pop() {
+            Some(v) => v,
+            None => continue,
+        };
+        if !target.is_empty() && lower.contains(&target) {
+            same = Some(last);
+        } else if lower.contains(".exe") && on_exe.is_none() {
+            on_exe = Some(last);
         }
     }
-    None
+    same.or(on_exe).or_else(|| find_md5s(notes).pop())
 }
 
 /// 解析 GitHub Releases API 的返回体。抽成纯函数便于离线单测。
@@ -182,7 +209,7 @@ pub fn parse_release(body: &str, current: &str) -> Result<UpdateInfo, String> {
         (Some(a), Some(b)) => a > b,
         _ => latest != current,
     };
-    let asset_md5 = find_md5(&notes);
+    let asset_md5 = pick_asset_md5(&notes, &asset_name);
     Ok(UpdateInfo {
         current: current.to_string(),
         latest,
@@ -490,6 +517,38 @@ mod tests {
         // 40 位 commit sha 不能被误当成 MD5
         assert_eq!(find_md5("commit 4dd2f13a0e3a34981e42ec06c1548e441a83a61f"), None);
         assert_eq!(find_md5("没有校验值"), None);
+    }
+
+    #[test]
+    fn md5_picks_the_one_on_the_asset_line() {
+        // 1.8.15 实际发布说明的形态：「验证」段落引用了上一版的 MD5，
+        // 「文件」段落才是本次附件的值。拿错会让下载校验必然失败。
+        let notes = "\
+## 验证\n\n\
+- 实测下载 v1.8.14 附件（3,661,312 字节），MD5 `7c1a1e90355c0a044da7ee4ad3b856fb` 校验通过。\n\n\
+## 文件\n\n\
+`UZLite-1.8.15.exe`（3,764,224 字节，MD5 `12a5c3f90071ae6ef6b3fe2196f25bfa`）\n";
+        assert_eq!(find_md5s(notes).len(), 2);
+        assert_eq!(
+            pick_asset_md5(notes, "UZLite-1.8.15.exe").as_deref(),
+            Some("12a5c3f90071ae6ef6b3fe2196f25bfa")
+        );
+        // 没有附件名也没 .exe 行时退回整篇最后一个
+        assert_eq!(
+            pick_asset_md5("旧 `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`\n新 `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`", "")
+                .as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        // parse_release 端到端走同一套挑选逻辑
+        let body = format!(
+            r#"{{"tag_name":"v1.8.15","body":{},"assets":[{{"name":"UZLite-1.8.15.exe","size":1,"browser_download_url":"https://x/UZLite-1.8.15.exe"}}]}}"#,
+            serde_json::to_string(notes).unwrap()
+        );
+        let info = parse_release(&body, "1.8.14").unwrap();
+        assert_eq!(
+            info.asset_md5.as_deref(),
+            Some("12a5c3f90071ae6ef6b3fe2196f25bfa")
+        );
     }
 
     #[test]

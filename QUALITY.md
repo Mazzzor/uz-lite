@@ -599,15 +599,15 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 
 | 项 | 结果 |
 |---|---|
-| Rust 单测 | 100 库测试 + 1 主程序测试通过（新增 update 7 项：MD5 标准向量、semver 比较、说明里提 MD5、Release JSON 解析与附件挑选、坏 JSON 不误报更新、附件名白名单、自替换脚本「退出后覆盖并兜底启动新文件」文本） |
+| Rust 单测 | 101 库测试 + 1 主程序测试通过（新增 update 8 项：MD5 标准向量、semver 比较、说明里提 MD5、说明里多个 MD5 时按附件所在行取值、Release JSON 解析与附件挑选、坏 JSON 不误报更新、附件名白名单、自替换脚本「退出后覆盖并兜底启动新文件」文本） |
 | 交互测试 | `tests/ux_flow.py` 82 项通过（新增 4 项：检查 → 显示说明与大小 → 下载 → 重启并更新的完整点击链、已是最新、检查失败的降级显示、自动检查开关随设置保存） |
-| 实测（`updcheck --download`） | 真实请求 `api.github.com` 查到最新 Release v1.8.14（附件 `UZLite-1.8.14.exe`，3,661,312 字节，说明里 MD5 `7c1a1e90355c0a044da7ee4ad3b856fb`）；本机 1.8.15 → `has_update=false`；附件下载并校验通过（phase=ready，大小 3,661,312 字节，MD5 一致） |
+| 实测（`updcheck --download`） | 真实请求 `api.github.com` 查到最新 Release v1.8.15；本机 1.8.15 → `has_update=false`；附件 `UZLite-1.8.15.exe`（3,764,736 字节）下载并校验通过（phase=ready，MD5 与说明一致）。此前以 v1.8.14 为最新时也跑通过一次（3,661,312 字节，MD5 `7c1a1e90355c0a044da7ee4ad3b856fb` 一致）。实测 v1.8.15 说明（「验证」段引用了旧版 MD5、「文件」段是本版 MD5）时发现 `find_md5` 取到第一个而拿错值，改为按「与附件名同一行」优先取值并在发布前修正 |
 | 实测（`updcheck --applytest`） | 临时目录实跑自替换：「新进程被拉起」「覆盖后的 exe 与新版一致」「apply.cmd 是否已自删」三项均为 true，退出码 0 |
-| 构建产物 | `dist/UZLite-1.8.15.exe`，3,764,224 字节，MD5 `12a5c3f90071ae6ef6b3fe2196f25bfa`（`cargo build --release --offline --locked`） |
+| 构建产物 | `dist/UZLite-1.8.15.exe`，3,764,736 字节，MD5 `7ad567a3cd5bd9ba28d438d2983a2416`（`cargo build --release --offline --locked`） |
 
 ### 取舍
 
-- 只信任 `https://` 下载地址、纯 ASCII 且以 `.exe` 结尾的附件名；MD5 来自 Release 说明（与发布流程里记录的一致），说明没写则退化为大小 + PE 头校验，不阻断更新。
+- 只信任 `https://` 下载地址、纯 ASCII 且以 `.exe` 结尾的附件名；MD5 来自 Release 说明（与发布流程里记录的一致），说明没写则退化为大小 + PE 头校验，不阻断更新。说明里出现多个 32 位十六进制串时（例如验证段落引用了旧版 MD5），取与附件名同一行的值，其次带 `.exe` 的行，最后才是整篇最后一个。
 - 自替换交给一个带重试上限的批处理脚本，而不是在进程内重命名自身：运行中的 exe 无法删除，脚本等进程退出后复制；失败时不会把用户卡在「程序已退出但没有新版本」——兜底直接启动已校验的新 exe（位于 update 目录）。
 - 自动检查只在启动时向 `api.github.com` 取一次版本信息，可关闭；不上传任何本地数据，也不在空配置时请求任何影视资源。
 - 该功能不做增量更新（每次完整下载约 3.5MB exe），也不支持回退到旧版本。
