@@ -590,18 +590,20 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 |---|---|---|
 | 查版本 | `src/update.rs` `check()` / `parse_release()` | `GET https://api.github.com/repos/Mazzzor/uz-lite/releases/latest`，走 `net::channels_for` 的代理/直连双通道（与视频源同一条链路，不读环境变量）；取 `tag_name` 去 `v` 前缀与 `CARGO_PKG_VERSION` 做 semver 比较；从 `assets` 里优先挑名字含版本号的 `.exe`，从说明里提取 32 位十六进制 MD5 |
 | 下载 | `src/update.rs` `download()` | 流式 `Response::chunk()` 写到 `%LOCALAPPDATA%\UZLite\update\`；进度写全局 `DlState`（phase/downloaded/total），前端轮询 `update_download_state`；校验：大小（附件 size）、MD5（说明里有就查）、PE 头 `MZ` 与文件名白名单（防路径穿越）；失败删残片并换下一条通道重试 |
-| 自替换 | `src/main.rs` `update_apply()` + `apply_script()` | 运行中的 exe 不能被覆盖：生成 `apply.cmd`（`copy /Y` 重试最多 15 次、间隔约 1 秒，成功则 `start` 原路径；当前目录不可写则兜底 `start` 更新目录里的新版本），以 `CREATE_NO_WINDOW` 拉起批处理，应用 600ms 后 `app.exit(0)`；路径里的 `%` 转义成 `%%` |
+| 自替换 | `src/main.rs` `update_apply()` + `src/update.rs` `apply_script()` | 运行中的 exe 不能被覆盖：生成 `apply.cmd`（`copy /Y` 重试最多 15 次、间隔约 1 秒，成功则 `start` 原路径；当前目录不可写则兜底 `start` 更新目录里的新版本），以 `CREATE_NO_WINDOW` 拉起批处理，应用 600ms 后 `app.exit(0)`；路径里的 `%` 转义成 `%%` |
 | 接口 | `src/main.rs` | `update_check` / `update_download` / `update_download_state` / `update_apply`；`Settings` 新增 `update_auto`（serde default = true，旧配置兼容） |
 | 界面 | `frontend/app.js` / `index.html` / `style.css` | 顶栏新增 `↑ 版本号` 徽标（仅发现新版时显示，点击进设置）；设置页新增「关于与更新」：当前版本、「检查更新」、启动自动检查开关、更新面板（版本号 / 日期 / Release 说明 / 文件大小 / 下载进度条 / 「立即重启并更新」）；自动检查为静默请求，失败不提示、不阻塞首页 |
-| 诊断 | `src/bin/updcheck.rs` | `cargo run --bin updcheck -- --download` 直接走一遍查询 + 下载 + 校验，便于排查 |
+| 诊断 | `src/bin/updcheck.rs` | `cargo run --bin updcheck -- --download` 直接走一遍查询 + 下载 + 校验；`-- --applytest` 在临时目录里模拟「旧程序占着 exe → 退出 → 脚本覆盖 → 拉起新进程 → 自删」，便于排查与回归 |
 
 ### 验证
 
 | 项 | 结果 |
 |---|---|
-| Rust 单测 | 99 库测试 + 2 主程序测试通过（新增 update 6 项：MD5 标准向量、semver 比较、说明里提 MD5、Release JSON 解析与附件挑选、坏 JSON 不误报更新、附件名白名单；主程序 1 项批处理脚本文本） |
+| Rust 单测 | 100 库测试 + 1 主程序测试通过（新增 update 7 项：MD5 标准向量、semver 比较、说明里提 MD5、Release JSON 解析与附件挑选、坏 JSON 不误报更新、附件名白名单、自替换脚本「退出后覆盖并兜底启动新文件」文本） |
 | 交互测试 | `tests/ux_flow.py` 82 项通过（新增 4 项：检查 → 显示说明与大小 → 下载 → 重启并更新的完整点击链、已是最新、检查失败的降级显示、自动检查开关随设置保存） |
-| 实测（发布后） | 见下方「交付前实测」补记 |
+| 实测（`updcheck --download`） | 真实请求 `api.github.com` 查到最新 Release v1.8.14（附件 `UZLite-1.8.14.exe`，3,661,312 字节，说明里 MD5 `7c1a1e90355c0a044da7ee4ad3b856fb`）；本机 1.8.15 → `has_update=false`；附件下载并校验通过（phase=ready，大小 3,661,312 字节，MD5 一致） |
+| 实测（`updcheck --applytest`） | 临时目录实跑自替换：「新进程被拉起」「覆盖后的 exe 与新版一致」「apply.cmd 是否已自删」三项均为 true，退出码 0 |
+| 构建产物 | `dist/UZLite-1.8.15.exe`，3,764,224 字节，MD5 `12a5c3f90071ae6ef6b3fe2196f25bfa`（`cargo build --release --offline --locked`） |
 
 ### 取舍
 

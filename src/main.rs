@@ -186,18 +186,6 @@ fn update_download_state() -> uzlite::update::DlState {
     uzlite::update::progress()
 }
 
-/// 自替换批处理：等当前进程退出后把新 exe 复制到当前路径并启动。
-/// 运行中的 exe 不能被覆盖，所以由脚本重试 copy（每次间隔 1 秒，最多 15 次）；
-/// 当前目录不可写时兜底为直接启动 update 目录里的新版本。
-fn apply_script(new_exe: &std::path::Path, cur_exe: &std::path::Path) -> String {
-    let esc = |p: &std::path::Path| p.display().to_string().replace('%', "%%");
-    format!(
-        "@echo off\r\nset /a n=0\r\n:retry\r\ncopy /Y \"{new}\" \"{cur}\" >nul 2>nul\r\nif not errorlevel 1 goto done\r\nset /a n+=1\r\nif %n% GEQ 15 goto fallback\r\nping -n 2 127.0.0.1 >nul\r\ngoto retry\r\n:done\r\nstart \"\" \"{cur}\"\r\ngoto cleanup\r\n:fallback\r\nstart \"\" \"{new}\"\r\n:cleanup\r\ndel /F /Q \"%~f0\" >nul 2>nul\r\n",
-        new = esc(new_exe),
-        cur = esc(cur_exe)
-    )
-}
-
 #[tauri::command]
 fn update_apply(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let new_exe = std::path::PathBuf::from(&path);
@@ -212,7 +200,7 @@ fn update_apply(app: tauri::AppHandle, path: String) -> Result<(), String> {
     return Err("仅支持 Windows".into());
 
     let script_path = uzlite::update::update_dir().join("apply.cmd");
-    std::fs::write(&script_path, apply_script(&new_exe, &cur_exe))
+    std::fs::write(&script_path, uzlite::update::apply_script(&new_exe, &cur_exe))
         .map_err(|e| format!("写入更新脚本失败：{e}"))?;
     // 先结束并清理分片会话，再拉起替换脚本；脚本会在本进程退出后才覆盖 exe
     uzlite::segfast::session::shutdown();
@@ -531,22 +519,4 @@ mod tests {
         assert_eq!(s.block_classes, ["广告"]);
     }
 
-    #[test]
-    fn apply_script_copies_after_exit_and_falls_back_to_new_file() {
-        let s = apply_script(
-            std::path::Path::new(r"C:\tmp\UZLite-1.8.15.exe"),
-            std::path::Path::new(r"C:\Apps\UZLite.exe"),
-        );
-        assert!(s.contains(r#"copy /Y "C:\tmp\UZLite-1.8.15.exe" "C:\Apps\UZLite.exe""#), "{s}");
-        assert!(s.contains("if %n% GEQ 15 goto fallback"), "必须有重试上限，不能死等");
-        assert!(s.contains(":done\r\nstart \"\" \"C:\\Apps\\UZLite.exe\""), "{s}");
-        assert!(s.contains(":fallback\r\nstart \"\" \"C:\\tmp\\UZLite-1.8.15.exe\""), "{s}");
-        assert!(s.contains(r#"del /F /Q "%~f0""#));
-        // 路径里的 % 在批处理里必须转义成 %%
-        let pct = apply_script(
-            std::path::Path::new(r"C:\100%\new.exe"),
-            std::path::Path::new(r"C:\100%\old.exe"),
-        );
-        assert!(pct.contains(r"100%%\new.exe"), "{pct}");
-    }
 }

@@ -1830,7 +1830,7 @@ async function renderSettings() {
       return;
     }
     if (!info.has_update) {
-      updBox.innerHTML = `<div class="upd-line ok">已是最新版本（${esc(info.latest)}）</div>`;
+      updBox.innerHTML = `<div class="upd-line ok">已是最新版本（当前 ${esc(info.current)}，GitHub 最新 ${esc(info.latest)}）</div>`;
       return;
     }
     const when = info.published_at ? String(info.published_at).slice(0, 10) : '';

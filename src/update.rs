@@ -366,6 +366,18 @@ pub async fn download(
     Err(format!("下载失败：{last}"))
 }
 
+/// 自替换批处理：等当前进程退出后把新 exe 复制到当前路径并启动。
+/// 运行中的 exe 不能被覆盖，所以由脚本重试 copy（每次间隔 1 秒，最多 15 次）；
+/// 当前目录不可写时兜底为直接启动 update 目录里的新版本。
+pub fn apply_script(new_exe: &std::path::Path, cur_exe: &std::path::Path) -> String {
+    let esc = |p: &std::path::Path| p.display().to_string().replace('%', "%%");
+    format!(
+        "@echo off\r\nset /a n=0\r\n:retry\r\ncopy /Y \"{new}\" \"{cur}\" >nul 2>nul\r\nif not errorlevel 1 goto done\r\nset /a n+=1\r\nif %n% GEQ 15 goto fallback\r\nping -n 2 127.0.0.1 >nul\r\ngoto retry\r\n:done\r\nstart \"\" \"{cur}\"\r\ngoto cleanup\r\n:fallback\r\nstart \"\" \"{new}\"\r\n:cleanup\r\ndel /F /Q \"%~f0\" >nul 2>nul\r\n",
+        new = esc(new_exe),
+        cur = esc(cur_exe)
+    )
+}
+
 // ---------------- MD5（避免为一次校验引入新依赖） ----------------
 
 pub fn md5(data: &[u8]) -> [u8; 16] {
@@ -511,6 +523,25 @@ mod tests {
     fn broken_release_json_is_an_error_not_a_false_update() {
         assert!(parse_release("not json", "1.8.14").is_err());
         assert!(parse_release(r#"{"assets":[]}"#, "1.8.14").is_err());
+    }
+
+    #[test]
+    fn apply_script_copies_after_exit_and_falls_back_to_new_file() {
+        let s = apply_script(
+            std::path::Path::new(r"C:\tmp\UZLite-1.8.15.exe"),
+            std::path::Path::new(r"C:\Apps\UZLite.exe"),
+        );
+        assert!(s.contains(r#"copy /Y "C:\tmp\UZLite-1.8.15.exe" "C:\Apps\UZLite.exe""#), "{s}");
+        assert!(s.contains("if %n% GEQ 15 goto fallback"), "必须有重试上限，不能死等");
+        assert!(s.contains(":done\r\nstart \"\" \"C:\\Apps\\UZLite.exe\""), "{s}");
+        assert!(s.contains(":fallback\r\nstart \"\" \"C:\\tmp\\UZLite-1.8.15.exe\""), "{s}");
+        assert!(s.contains(r#"del /F /Q "%~f0""#));
+        // 路径里的 % 在批处理里必须转义成 %%
+        let pct = apply_script(
+            std::path::Path::new(r"C:\100%\new.exe"),
+            std::path::Path::new(r"C:\100%\old.exe"),
+        );
+        assert!(pct.contains(r"100%%\new.exe"), "{pct}");
     }
 
     #[test]
