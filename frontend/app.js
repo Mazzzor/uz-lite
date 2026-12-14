@@ -1318,9 +1318,10 @@ function loadMedia(original, parsed) {
   // 限制首帧等待时间，不能因为解析返回 200 就一直等待坏清单或分片。
   // 只给固定 5 秒会把"还在正常下载分片、只是起播慢"的解析线路判死：用户看到画面或
   // 预加载已经有进展，却突然收到「解析线路不可用，已切回原线路」。改成停顿看门狗：
-  // 5 秒没有任何数据进展才回退，有进展就续命；整条解析线路最多等 20 秒，届时仍未起播同样回退。
+  // 5 秒没有任何字节/分片进展才回退，有进展就续命；整条解析线路最多等 30 秒，届时仍未起播同样回退。
+  // 实测单个分片 1.4MB 经代理要 5~10 秒才下完，不能只按「完成的分片」算进展。
   const stall = parsed ? 5000 : 35000;
-  const deadline = performance.now() + (parsed ? 20000 : 35000);
+  const deadline = performance.now() + (parsed ? 30000 : 35000);
   let waitingTap = false;
   const arm = () => {
     if (seq !== playSeq || waitingTap) return;
@@ -1395,6 +1396,9 @@ function loadMedia(original, parsed) {
   }
 
   const track = playback.track = new SegTrack(video, position);
+  // SegFast 后台会话收到字节就把进展喂给看门狗：分片很大、经代理下载慢时，
+  // 首个分片完成前也可能已经下载了好几秒，不能被当成卡死切回原线路。
+  track.onProgress = alive;
   // hls.js 自带有限的分片和清单重试。fatal 表示这些重试已耗尽。
   try {
     const stream = hls = new window.Hls({

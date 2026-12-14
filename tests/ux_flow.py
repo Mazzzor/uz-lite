@@ -471,11 +471,35 @@ class Flows(unittest.TestCase):
         self.click(".card")
         self.p.clock.install()
         self.click("#play-btn")
-        for _ in range(5):                    # 每 4s 都有进展，但总是不起播
+        for _ in range(9):                    # 每 4s 都有进展，但总是不起播（总上限 30s）
             self.p.clock.fast_forward(4000)
             if self.js("loads.length===1"):
                 self.js("loads[0].frag()")
         self.assertTrue(self.js("loads.length===2 && loads[1].url.includes('ep5.M3U8')"))
+
+    def test_seg_byte_progress_keeps_parser_alive(self):
+        # 大分片经代理下载很慢：首片完成前已经有字节进来，不能被 5 秒看门狗误杀。
+        self.use_parser()
+        self.click(".card")
+        self.p.clock.install()
+        self.click("#play-btn")
+        self.js("""() => {
+          window.rx = 0;
+          window.route = {
+            seg_begin: () => 's1', seg_end: () => true, seg_ranges: () => [],
+            seg_progress: () => { rx += 100; return [0, 1, rx, 1, false, 0]; },
+          };
+          playback.track.attach({live: false, fragments: [
+            {sn: 0, type: 'main', url: 'https://media.invalid/0.ts', duration: 2, start: 0}]}, 0);
+        }""")
+        self.p.clock.fast_forward(4000)
+        self.js("""(async () => {
+          await playback.track.current.ready;
+          await playback.track.poll(playback.track.current);
+        })()""")
+        self.p.clock.fast_forward(4000)       # 累计 8s：没有进展早就回退了
+        self.assertTrue(self.js("loads.length===1 && !loads[0].destroyed"))
+        self.assertGreater(self.js("rx"), 0)
 
     def test_open_and_remove_favorite(self):
         self.nav("fav")

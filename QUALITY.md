@@ -480,3 +480,48 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 
 - 解析线路最坏等待仍是 20 秒（而不是无限）：坏清单若持续"假装有进展"也不会无限卡住；无进展的坏清单仍在 5 秒回退，比 1.8.5 的 15 秒快。
 - 20 秒上限没有覆盖「起播超过 20 秒但确实能播」的极端慢源；超过即回退原线路，与原线路 35 秒的容差保持不变。
+
+## 1.8.8（2026-12-14）：解析线路起播看门狗改为字节级进度
+
+### 用户反馈
+
+给定 `https://98jpm3u8.vip/20261213/79c3bd85c954c5c0/index.m3u8` 无法正常加载，要求查清原因并避免再犯。
+
+### 排查（E1-E5）
+
+| ID | 手段 | 结论 |
+| --- | --- | --- |
+| E1 | `netdiag` 读系统代理（已启用 `http://127.0.0.1:10808`）+ WebView2 内核直接 fetch | 排除网络：key 走代理 200(183ms)、直连超时；seg 走代理 200(1812ms)、直连超时/502；Edge 内核直取 m3u8 200/3436B/1783ms、key 200/16B/1359ms、seg 200/1,401,168B/6765ms |
+| E2 | 本地 8899 端口纯 hls.js 1.7.5 试验页（无 SegFast、无解析） | 排除 hls.js：6 秒起播，事件 `MANIFEST_PARSED → KEY_LOADED → FRAG_LOADED#0 → FRAG_BUFFERED#0 → playing` |
+| E3 | 解析接口 `http://192.168.68.100:1231/m3u8api/index.php?url=…` | 排除解析接口：返回缓存的 m3u8 与原始清单逐字节相同（3436 字节，同一 AES-128 key 与 98cdn 分片）；192.168.* 在代理绕过表内，直连 |
+| E4 | 1.8.7 + 真实 `state.json` 副本探针复现该源 | **复现**：8.1s 弹「解析线路不可用，已切回原线路」，而此时 SegFast 面板显示「预加载 0% · 测速中」；单片约 1.4MB 经代理要 5~10s 才下完，`p.bytes` 原先只在下片完成时累加 → 5 秒看门狗看不到任何进展 → `fail()` 回退 → 原线路自身 19.2s 才起播 |
+| E5 | 事件面核对 | 1.8.7 看门狗只由 `FRAG_LOADED` / `FRAG_BUFFERED` / `oncanplay` 续命，对「正在下载、还没下完一片」完全无感知；hls.js 1.7.5 也**没有** `FRAG_LOAD_PROGRESS`（源码 grep 0 命中），只能下沉到 SegFast 做字节级进度 |
+
+### 改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/segfast/download.rs:79` / `:95` / `:125` | `request()` / `request_once()` 增加 `media` 参数，收包逐 chunk `media.update(\|p\| p.bytes += chunk.len() as u64)`——字节在传输过程中即计入进度 |
+| `src/segfast/download.rs:245` | 完成时只 `p.done += 1`（字节已在收包时累加，不重复计） |
+| `src/segfast/download.rs:201` / `:234-236` | 调度器吞吐采样改为字节差（`total = media.update(\|p\| p.bytes)` 与 `sampled` 求差），不再依赖「片完成」计数 |
+| `frontend/segfast.js:136-138` | `SegTrack.poll()`：`bytes > c.seenBytes` 即更新并 `this.onProgress?.()`；`seg_progress` 元组语义不变（`_seg_done` 本来就忽略 `bytes` 位） |
+| `frontend/segfast.js:188-191` | `segLoader` 未命中走原生 loader 时包装 `callbacks.onProgress`，同样把字节进度上报给 `track.onProgress` |
+| `frontend/app.js:1323-1324` | 解析线路总上限 20 秒 → 30 秒；停顿阈值仍 5 秒、原线路 35 秒不变 |
+| `frontend/app.js:1401` | `track.onProgress = alive`：字节增长即为进展，给起播看门狗续命 |
+| `tests/ux_flow.py` | 新增 `test_seg_byte_progress_keeps_parser_alive`（`seg_progress` 桩持续吐字节，虚拟时间 2×4s 后线路仍存活、未重建）；`test_parser_progress_still_bounded_by_total_wait` 循环 5 → 9 次覆盖 30 秒总上限 |
+| `Cargo.toml` / `tauri.conf.json` / `tests/desktop_smoke.py:198` / `.gitignore` / `README.md` | 版本 1.8.7 → 1.8.8、白名单放行 `dist/UZLite-1.8.8.exe`、README 两处「当前最新」与版本历史 |
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `tests/ux_flow.py` | 54 passed（原 53 + 新增 1） |
+| `verify.ps1` 全链路 | exit=0（78 passed + main 1 / ux_flow 54 / desktop_smoke 12 PASS / preload_smoke 10 PASS / seg_e2e 10 通过 0 失败） |
+| 真实配置副本探针对比（同一源） | 1.8.7：8.1s 弹「解析线路不可用，已切回原线路」，19.2s 才起播；1.8.8：`toast` 全程为空，SegFast 速度 304 KB/s → 701 KB/s → 1.5 MB/s 逐秒上升，**12.2s 起播**（`playing` @rs4）、13.2s 确认 `currentTime` 1.6s；网络仅 `RESP 200` key 与 `seg_00000.ts` |
+| `dist/UZLite-1.8.8.exe` | 3,619,328 字节，md5 `13d225640b950667e2d792e4efccd482`，与 `target/release/uzlite.exe` 一致 |
+
+### 取舍与防再犯
+
+- 字节级进度的语义是「有数据在流动就不算卡死」；整条解析线路仍有 30 秒总上限兜底，坏清单即使持续吐无效字节也不会无限卡住。超过 30 秒即回退原线路，原线路 35 秒容差不变。
+- 没有再引入 hls.js 的加载进度事件：1.7.5 无 `FRAG_LOAD_PROGRESS`，且字节进度对所有加载通道（SegFast 快路径 + 原生 loader 回退路径）都成立。
+- 防再犯由三段自动化用例构成回归网：①慢但持续下载的解析线路不被 5 秒误杀；②持续有进展仍受总上限约束；③SegFast 字节进度给看门狗续命（本次缺陷的直接形状）。

@@ -76,12 +76,12 @@ enum Failure {
     Unsupported,
 }
 
-async fn request(url: &str) -> Result<Vec<u8>, Failure> {
+async fn request(media: &Media, url: &str) -> Result<Vec<u8>, Failure> {
     // 分片同样跟随系统代理，首选通道失败换另一条（代理/直连各有利弊，
     // 见 src/net.rs 顶部的实测表）。
     let mut last = Failure::Network;
     for ch in crate::net::channels_for(url) {
-        match request_once(&ch.client, url).await {
+        match request_once(&ch.client, url, media).await {
             Ok(data) => {
                 crate::net::note_channel(url, ch.proxied);
                 return Ok(data);
@@ -92,7 +92,7 @@ async fn request(url: &str) -> Result<Vec<u8>, Failure> {
     Err(last)
 }
 
-async fn request_once(cli: &reqwest::Client, url: &str) -> Result<Vec<u8>, Failure> {
+async fn request_once(cli: &reqwest::Client, url: &str, media: &Media) -> Result<Vec<u8>, Failure> {
     let mut res = cli
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -120,6 +120,9 @@ async fn request_once(cli: &reqwest::Client, url: &str) -> Result<Vec<u8>, Failu
             return Err(Failure::Unsupported);
         }
         data.extend_from_slice(&chunk);
+        // 收到字节即计入进度：前端用它判断「还在下载」并给起播看门狗续命。
+        // 只按整片完成计数会让慢速大分片在下载途中被误判为卡死。
+        media.update(|p| p.bytes += chunk.len() as u64);
     }
     if data.is_empty() {
         Err(Failure::Network)
@@ -145,18 +148,18 @@ async fn fetch_bytes(media: &Media, url: &str, index: usize) -> Result<Vec<u8>, 
             }
         }
     };
-    let primary = request(url);
+    let primary = request(media, url);
     tokio::pin!(primary);
     tokio::select! {
         biased;
         result = &mut primary => {
             if result != Err(Failure::Network) { return result; }
             time::sleep(Duration::from_millis(250)).await;
-            request(url).await
+            request(media, url).await
         }
         _ = rescue_due => {
             let Ok(_permit) = media.rescue.try_acquire() else { return primary.await; };
-            let backup = request(url);
+            let backup = request(media, url);
             tokio::pin!(backup);
             tokio::select! {
                 a = &mut primary => match a { Ok(_) => a, Err(_) => backup.await },
@@ -195,7 +198,7 @@ pub(super) async fn run(
     let mut tick = time::interval_at(Instant::now() + PERIOD, PERIOD);
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut sample_at = Instant::now();
-    let mut bytes = 0;
+    let mut sampled = 0u64;
     let mut errors = 0;
     let mut urgent = false;
     let mut cool_until = Instant::now();
@@ -227,15 +230,19 @@ pub(super) async fn run(
             _=time::sleep_until(cool_until), if cooling=>{},
             _=tick.tick()=>{
                 let elapsed=sample_at.elapsed().as_secs_f64().max(0.01);
-                if !cooling {rate.sample(bytes as f64 / elapsed,errors);}
-                bytes=0;errors=0;sample_at=Instant::now();
+                // 吞吐按「收到的字节」算（含尚未下载完的分片），不再只算整片完成。
+                let total=media.update(|p| p.bytes);
+                let delta=total.saturating_sub(sampled);
+                sampled=total;
+                if !cooling {rate.sample(delta as f64 / elapsed,errors);}
+                errors=0;sample_at=Instant::now();
             },
             Some((i,result))=running.next(), if !running.is_empty()=>{
                 first=false;
                 match result {
-                    Ok(n)=>{
-                        bytes+=n;
-                        media.update(|p|{p.done+=1;p.bytes+=n;});
+                    // 字节数已在收包时累加，这里只记完成片数，避免重复计数。
+                    Ok(_)=>{
+                        media.update(|p|{p.done+=1;});
                     },
                     Err(failure)=>{
                         errors+=1;

@@ -131,6 +131,12 @@ class SegTrack {
       const [stats,spans] = await Promise.all(['seg_progress','seg_ranges'].map(cmd=>invoke(cmd,{id:c.id})));
       if (this.current!==c || !stats[1]) return;
       const [done,total,bytes,active,finished,failed] = stats;
+      // 收到字节即算进展：大分片经代理可能要 5~10 秒才下完一片，
+      // 只按「完成的分片」通知会让起播看门狗误判卡死。
+      if (bytes > (c.seenBytes || 0)) {
+        c.seenBytes = bytes;
+        this.onProgress?.();
+      }
       const ranges = spans.map(([i,j])=>[c.parts[i].start,c.parts[j-1].start+c.parts[j-1].duration]);
       const seconds = ranges.reduce((n,[a,b])=>n+b-a,0);
       const now = performance.now(), elapsed = (now-c.time)/1000;
@@ -177,7 +183,14 @@ function segLoader(track,preview=false) {
         if (this.context!==ctx || stats.aborted || !this.pending) return;
         this.pending=false;
         // 原生 loader 依赖 loading.start===0，未命中时不能提前写它。
-        if (!buf) return super.load(ctx,config,callbacks);
+        if (!buf) {
+          // 退回原生加载时，字节进度也要通知播放器（用于起播看门狗续命）。
+          const original = callbacks.onProgress;
+          const wrapped = track.onProgress
+            ? { ...callbacks, onProgress(...a) { track.onProgress(); original?.(...a); } }
+            : callbacks;
+          return super.load(ctx,config,wrapped);
+        }
         stats.loading.start=started;
         stats.loading.first=stats.loading.end=performance.now();
         stats.loaded=stats.total=buf.byteLength;

@@ -195,7 +195,7 @@ def launch(pw, base, test):
         try:
             p.wait_for_selector('#grid .card:not(.skeleton)')
             assert p.inner_text('#grid .name') == '本地演示'
-            assert p.evaluate("invoke('version')") == '1.8.7'
+            assert p.evaluate("invoke('version')") == '1.8.8'
             test(p)
             assert not errors, errors
         except Exception:
