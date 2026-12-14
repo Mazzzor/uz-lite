@@ -54,7 +54,7 @@
 - frontend/library.js 管理收藏、历史、续播选择和写入顺序。实际开始播放才记历史；暂停、换集、关闭播放器、正常播放约每 10 秒保存。异常断电或强制结束进程可能丢失最后一段进度。已关闭记录时不写新历史，既有历史可手动清除。
 - frontend/catalog.js 限制同时发起的源请求数，快源先显示，慢源后追加；旧查询不再更新当前界面。已经发出的请求可能仍在后端完成。新源以单表单编辑，标识用于关联收藏与历史。
 - frontend/app.js 仍承担页面与媒体绑定。播放器会话、搜索与详情分别校验异步结果是否过期。下一步拆分播放器状态机和设置表单，保留用户行为测试。
-- 构建结构沿用项目配置：frontend 与 uzlite 是同级目录，不能只保存 uzlite 的 Git 目录。完整源码包包含这两个目录。
+- ~~构建结构沿用项目配置：frontend 与 uzlite 是同级目录，不能只保存 uzlite 的 Git 目录。~~ **已在 1.8.4 后更正**：`frontend/` 移进 `uzlite/`，`frontendDist` 改为 `"frontend"`，见下方「仓库化改造」。
 
 ## 回归与发版
 
@@ -268,6 +268,38 @@ function apply(e) {
 `name = "uzlite"` 的 version，改 `Cargo.toml` 就必须同步。
 先用 `cargo build --offline`（不加 `--locked`）更新 lock，
 之后 `--locked` 才能正常用。
+
+## 仓库化改造（2026-12-14）
+
+把项目上传到 GitHub 前，先解决了「一个仓库装不下两个目录」的结构问题。
+
+### 改动
+
+| 项 | 改前 | 改后 |
+| --- | --- | --- |
+| 前端位置 | `F:/AI/workbuddy/逆向/frontend`（uzlite 的同级） | `uzlite/frontend` |
+| `tauri.conf.json` `frontendDist` | `"../frontend"` | `"frontend"` |
+| `verify.ps1:85` node 语法检查路径 | `"../frontend/$file"` | `"frontend/$file"` |
+| `tests/ux_flow.py:7` `ROOT` | `parents[2] / "frontend"` | `parents[1] / "frontend"` |
+
+原结构下 `uzlite/.git` 只覆盖后端，前端在仓库外面，克隆下来编译不过。
+父目录 `F:/AI/workbuddy/逆向/` 混着十几个无关项目，不能在那里建仓库。
+
+备份：`F:/AI/workbuddy/逆向/frontend.bak.20261214`（迁移前的完整副本）。
+
+### 迁移后验证
+
+`pwsh -File verify.ps1` 全链路 exit=0：
+
+| 项 | 结果 |
+| --- | --- |
+| node --check（5 个 js） | 通过 |
+| `cargo test --offline --locked` | 76 passed |
+| `tests/ux_flow.py` | 45 passed / 25.9s |
+| `cargo build --release --offline --locked` | 2m47s |
+| `tests/desktop_smoke.py` | 12 PASS |
+| `tests/preload_smoke.py` | 10 PASS |
+| `tests/seg_e2e.py` | 10 通过 / 0 失败 |
 
 ## 清理记录（2026-12-14）
 
