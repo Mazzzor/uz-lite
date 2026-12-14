@@ -162,9 +162,6 @@ fn search_unsupported() -> Vec<String> {
 #[tauri::command]
 fn net_routing() -> Vec<(String, String)> {
     net::routing_table()
-        .into_iter()
-        .map(|(a, b)| (a, b.to_string()))
-        .collect()
 }
 
 // ---------------- 源管理 / TVBox 导入导出 ----------------
@@ -236,29 +233,39 @@ async fn resolve_play_url(url: String) -> Option<parseapi::Parsed> {
 }
 
 /// 实测某 URL 走当前分流策略是否可达（供"诊断网络"按钮用）
+///
+/// 按 `clients_for` 的优先级逐个通道试：系统代理启用时先试代理，
+/// 失败再试直连；报告实际成功的那条通道，两条都失败则报告全部失败原因。
 #[tauri::command]
 async fn net_probe(url: String) -> String {
     let t = std::time::Instant::now();
-    let cli = net::client_for(&url);
-    let via = if net::need_proxy(&url) {
-        "代理"
+    let mut fails: Vec<String> = Vec::new();
+    for ch in net::channels_for(&url) {
+        let label = if ch.proxied { "代理" } else { "直连" };
+        match ch
+            .client
+            .get(&url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                net::note_channel(&url, ch.proxied);
+                return format!(
+                    "{} · HTTP {} · {}ms",
+                    label,
+                    r.status().as_u16(),
+                    t.elapsed().as_millis()
+                );
+            }
+            Err(e) => fails.push(format!("{} · 失败: {}", label, e.without_url())),
+        }
+    }
+    if fails.is_empty() {
+        "无可用通道".to_string()
     } else {
-        "直连"
-    };
-    match cli
-        .get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
-        Ok(r) => format!(
-            "{} · HTTP {} · {}ms",
-            via,
-            r.status().as_u16(),
-            t.elapsed().as_millis()
-        ),
-        Err(e) => format!("{} · 失败: {}", via, e),
+        fails.join("；")
     }
 }
 

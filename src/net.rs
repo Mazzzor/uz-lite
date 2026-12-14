@@ -1,106 +1,46 @@
-//! 统一网络层：按目标域名分流，而不是让 reqwest 盲从环境变量。
+//! 统一网络层：**跟随 Windows 系统代理设置**，与浏览器行为一致。
 //!
-//! ## 为什么需要这一层
+//! ## 为什么改成跟随系统代理（1.8.5）
 //!
-//! 实测数据（`bench_proxy.py`，每项 3 次均值）：
+//! 1.8.4 及之前按「域名白名单」分流：只有 5 个写死的图床域名走代理，
+//! 其余（含用户添加的所有视频源）一律直连。用户开了 v2rayN 后，
+//! 浏览器能打开的源在应用里依然 `10054 连接被重置`。
 //!
-//! | 目标      | 直连      | 系统代理 10808 | 环境变量 10014 |
-//! |-----------|-----------|----------------|----------------|
-//! | 采集 API  | **0.544s** | 1.511s        | 0.878s         |
-//! | m3u8      | 1.875s    | 4.241s         | **1.383s**     |
-//! | 视频分片  | 2.807s    | 2.535s         | **1.442s**     |
-//! | 图床      | **失败**   | **成功**       | **失败**        |
+//! 实测（2026-12-14，本机 v2rayN → 127.0.0.1:10808，注册表 ProxyEnable=1）：
 //!
-//! 结论：
-//! 1. 采集 API 直连最快，走代理纯属浪费。
-//! 2. 图床（Cloudflare 后置域名）**只有**系统代理能通，直连 TLS 被掐断。
-//! 3. `HTTPS_PROXY` 环境变量（10014）是别的进程注入的沙箱代理，
-//!    它能通 API 和视频，但**通不了图床** —— reqwest 默认会读这个变量，
-//!    导致图片下载全部失败。这是"封面加载不出来"的真正根因。
+//! | 源 | 直连 | 走系统代理 |
+//! |---|---|---|
+//! | 桃花 thzy1.me | **10054 连接被重置** | **200** |
+//! | 精品短剧 jp98.vip | **10054 连接被重置** | **200** |
+//! | 百度云 api.apibdzy.com | 200 | `CERTIFICATE_VERIFY_FAILED` |
+//! | 闪电 caiji.shandianzy.vip | 200 | `CERTIFICATE_VERIFY_FAILED` |
+//! | 360zy / 最大 / 吉吉 / 鸭鸭 / 牛牛 / 快车 | 200 | 200 |
 //!
-//! 因此不能用 `Client::builder()` 的默认行为（自动读 env 代理），
-//! 必须显式 `.no_proxy()` 后再按域名挑选通道。
+//! 结论：**必须走系统代理，且失败要回退直连** —— 有源只有代理通，
+//! 也有源反过来只有直连通（代理链路的证书吊销检查离线，SChannel 直接拒握手）。
+//!
+//! ## 三条硬约束
+//!
+//! 1. **不读 `HTTPS_PROXY` / `ALL_PROXY` 环境变量**。本机该变量被其它进程
+//!    污染成 `10014`，那个代理通不了图床，正是旧的「封面加载不出来」根因。
+//!    所以每个 Client 都显式 `.no_proxy()` 或显式 `.proxy(...)`，绝不留默认行为。
+//! 2. **不调 `reg.exe`**。本机安全策略把 `reg.exe` 列入程序黑名单
+//!    （`PROGRAM BLOCKED BY SECURITY POLICY`），改用 `RegGetValueW` 直接读。
+//! 3. **不缓存到进程级永不刷新**。用户随时会开关 v2rayN，代理地址与绕过清单
+//!    每次调用现读注册表（微秒级），只有 Client 对象按地址缓存复用连接池。
 
-use once_cell::sync::OnceCell;
 use reqwest::Client;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// 系统代理地址（从注册表读，读不到则用常见默认）
-static SYS_PROXY: OnceCell<Option<String>> = OnceCell::new();
+/// 当前用户 Internet 设置键（`ProxyEnable` / `ProxyServer` / `ProxyOverride`）
+const REG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-/// 不走代理的域名后缀（采集 API、视频 CDN 直连更快）
-const DIRECT_SUFFIXES: &[&str] = &[
-    // 采集 API 站点
-    "360zyzz.com",
-    "360zy.com",
-    "hhzyapi.com",
-    "apibdzy.com",
-    "zuidapi.com",
-    "wujinapi.com",
-    // 视频 CDN（直连或走系统代理都行，但直连不比代理慢）
-    "maowushi.com",
-];
-
-/// 必须走代理的域名后缀（Cloudflare 后置，直连 TLS 被掐）
-const PROXY_SUFFIXES: &[&str] = &[
-    "zuidapic.com",
-    "doubanio.com",
-    "douban.com",
-    "iyf.tv",
-    "hhmage.com",
-];
-
-/// 探测本机可用代理：纯 socket 连接测试，不依赖任何外部进程。
-///
-/// 为什么不用 `reg query`：本机安全策略把 `reg.exe` 列入程序黑名单，
-/// 子进程直接启动失败（PROGRAM BLOCKED BY SECURITY POLICY）。
-/// 也不读 `HTTPS_PROXY` 环境变量 —— 本机该变量被别的进程污染成 10014，
-/// 那个代理通不了图床，正是"封面加载不出来"的根因。
-fn probe_local_proxy() -> Option<String> {
-    // 按常见客户端默认端口顺序探测（Clash/V2Ray 系 / v2rayN / 其它）
-    const PORTS: &[u16] = &[10808, 10809, 7890, 7897, 2080, 1080, 8080];
-    for port in PORTS {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            return Some(format!("http://127.0.0.1:{}", port));
-        }
-    }
-    None
-}
-
-/// 系统代理（懒加载 + 缓存）
-pub fn system_proxy() -> Option<&'static str> {
-    SYS_PROXY.get_or_init(probe_local_proxy).as_deref()
-}
-
-/// 该 URL 是否必须走代理
-pub fn need_proxy(url: &str) -> bool {
-    let host = host_of(url);
-    PROXY_SUFFIXES.iter().any(|s| host.ends_with(s))
-}
-
-/// 该 URL 是否应该直连（即使有系统代理）
-pub fn prefer_direct(url: &str) -> bool {
-    let host = host_of(url);
-    DIRECT_SUFFIXES.iter().any(|s| host.ends_with(s))
-}
-
-fn host_of(url: &str) -> String {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_lowercase()
-}
+// ===================== 直连客户端 =====================
 
 /// 直连客户端：**显式 no_proxy**，防止 reqwest 自动读取被污染的环境变量
 pub fn direct_client() -> &'static Client {
-    static C: OnceCell<Client> = OnceCell::new();
+    static C: OnceLock<Client> = OnceLock::new();
     C.get_or_init(|| {
         Client::builder()
             .no_proxy()
@@ -115,50 +55,371 @@ pub fn direct_client() -> &'static Client {
     })
 }
 
-/// 代理客户端（懒加载，按代理地址缓存）
-pub fn proxy_client() -> Option<&'static Client> {
-    static C: OnceCell<Option<Client>> = OnceCell::new();
-    C.get_or_init(|| {
-        let p = system_proxy()?;
-        let px = reqwest::Proxy::all(p).ok()?;
-        Client::builder()
-            .proxy(px)
-            .timeout(Duration::from_secs(12))
-            .connect_timeout(Duration::from_secs(6))
-            .pool_max_idle_per_host(32)
-            .tcp_nodelay(true)
-            .gzip(true)
-            .brotli(true)
-            .build()
-            .ok()
-    })
-    .as_ref()
+// ===================== 系统代理读取 =====================
+
+/// 读 Windows 系统代理地址（已归一化成 `http://host:port`）。
+///
+/// 返回 `None` 表示：未启用代理 / 未设置服务器 / 只有 socks 条目（reqwest 不支持）。
+pub fn system_proxy() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_proxy()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
-/// 按 URL 自动挑选客户端：必须代理的走代理，其余直连
-pub fn client_for(url: &str) -> &'static Client {
-    if need_proxy(url) {
-        if let Some(c) = proxy_client() {
-            return c;
+/// 读 `ProxyOverride`（不走代理的主机清单，`;` 分隔，支持 `*` 通配与 `<local>`）
+pub fn proxy_override_list() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        match reg_sz(REG_KEY, "ProxyOverride") {
+            Some(s) => s
+                .split(';')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            None => Vec::new(),
         }
     }
-    direct_client()
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
-/// 分流策略自检：返回 (域名, 策略) 供诊断用
-pub fn routing_table() -> Vec<(String, &'static str)> {
-    let mut v = Vec::new();
-    if let Some(p) = system_proxy() {
-        v.push(("系统代理".to_string(), p));
+#[cfg(windows)]
+fn windows_proxy() -> Option<String> {
+    // ProxyEnable 缺失或 0 → 用户没开系统代理，全部直连
+    if reg_dword(REG_KEY, "ProxyEnable")? == 0 {
+        return None;
+    }
+    normalize_proxy_server(&reg_sz(REG_KEY, "ProxyServer")?)
+}
+
+/// 把注册表里的 `ProxyServer` 归一化成 reqwest 能吃的形式。
+///
+/// 两种格式都要处理：
+/// - `127.0.0.1:10808`
+/// - `http=127.0.0.1:10808;https=127.0.0.1:10808;socks=127.0.0.1:10808`
+fn normalize_proxy_server(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let entry = if raw.contains('=') {
+        // 按协议分派：HTTPS 优先，其次 HTTP；socks 条目直接跳过（reqwest 的
+        // Proxy::all 只支持 http/https，塞进去会连不上）
+        let mut chosen: Option<&str> = None;
+        for part in raw.split(';') {
+            let part = part.trim();
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if k == "https" {
+                chosen = Some(v);
+                break;
+            }
+            if k == "http" && chosen.is_none() {
+                chosen = Some(v);
+            }
+        }
+        chosen?
     } else {
-        v.push(("系统代理".to_string(), "未检测到"));
+        raw
+    };
+    let with_scheme = if entry.contains("://") {
+        entry.to_string()
+    } else {
+        format!("http://{entry}")
+    };
+    let lower = with_scheme.to_ascii_lowercase();
+    if lower.starts_with("socks") || !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
     }
-    for d in DIRECT_SUFFIXES {
-        v.push((format!("*.{}", d), "直连"));
+    Some(with_scheme)
+}
+
+// ===================== 注册表底层（RegGetValueW） =====================
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn reg_dword(subkey: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_DWORD, RegGetValueW};
+    let sub = wide(subkey);
+    let nm = wide(name);
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: 两个 PCWSTR 都是本函数持有的、以 NUL 结尾的宽字符串；
+    // pvdata 指向栈上 u32，pcbdata 声明的长度与之一致。
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            nm.as_ptr(),
+            RRF_RT_DWORD,
+            std::ptr::null_mut(),
+            &mut val as *mut u32 as *mut core::ffi::c_void,
+            &mut size,
+        )
+    };
+    if rc == 0 { Some(val) } else { None }
+}
+
+#[cfg(windows)]
+fn reg_sz(subkey: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let sub = wide(subkey);
+    let nm = wide(name);
+    let mut buf: Vec<u16> = vec![0; 4096];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: 同 reg_dword；缓冲区 4096 个 u16 足够容纳本机所有
+    // ProxyServer/ProxyOverride 实测量级（实测几十字节）。
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            nm.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return None;
     }
-    for d in PROXY_SUFFIXES {
-        v.push((format!("*.{}", d), "走代理"));
+    let len = ((size as usize) / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    let s = s.trim_end_matches('\0').trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+// ===================== 代理客户端 =====================
+
+/// 按代理地址缓存一个 Client（复用连接池）；地址变了立刻重建。
+static PROXY_CACHE: Mutex<Option<(String, Client)>> = Mutex::new(None);
+
+/// 代理客户端。系统代理未启用时返回 `None`。
+pub fn proxy_client() -> Option<Client> {
+    let addr = system_proxy()?;
+    {
+        let guard = PROXY_CACHE.lock().ok()?;
+        if let Some((cached, client)) = guard.as_ref() {
+            if *cached == addr {
+                return Some(client.clone());
+            }
+        }
     }
+    let px = reqwest::Proxy::all(&addr).ok()?;
+    let client = Client::builder()
+        .proxy(px)
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(6))
+        .pool_max_idle_per_host(32)
+        .tcp_nodelay(true)
+        .gzip(true)
+        .brotli(true)
+        .build()
+        .ok()?;
+    if let Ok(mut guard) = PROXY_CACHE.lock() {
+        *guard = Some((addr, client.clone()));
+    }
+    Some(client)
+}
+
+// ===================== 分流判定 =====================
+
+fn host_of(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host == "[::1]"
+        || host == "0.0.0.0"
+        || host.starts_with("127.")
+}
+
+/// Windows `ProxyOverride` 的通配规则：`*` 可出现在首尾，`<local>` 表示不含点的主机名。
+fn wildcard_match(pattern: &str, host: &str) -> bool {
+    let p = pattern.to_ascii_lowercase();
+    let h = host.to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if let Some(rest) = p.strip_prefix('*') {
+        h.ends_with(rest)
+    } else if let Some(rest) = p.strip_suffix('*') {
+        h.starts_with(rest)
+    } else {
+        h == p
+    }
+}
+
+/// 该主机是否命中「不走代理」清单。
+pub fn bypass_proxy(host: &str, overrides: &[String]) -> bool {
+    if host.is_empty() || is_loopback(host) {
+        return true;
+    }
+    for ov in overrides {
+        let o = ov.trim();
+        if o.is_empty() {
+            continue;
+        }
+        if o.eq_ignore_ascii_case("<local>") {
+            // 不含点的主机名 = 本地区域网
+            if !host.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        if wildcard_match(o, host) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 该 URL 的首选通道是否为系统代理。
+pub fn need_proxy(url: &str) -> bool {
+    if system_proxy().is_none() {
+        return false;
+    }
+    !bypass_proxy(&host_of(url), &proxy_override_list())
+}
+
+// ===================== 对外接口 =====================
+
+/// 一条可选通道：客户端 + 它是不是走系统代理
+pub struct Channel {
+    pub client: Client,
+    pub proxied: bool,
+}
+
+/// 每个主机的「上次成功通道」记忆：true = 代理，false = 直连。
+///
+/// 为什么需要：百度云/闪电这类源在系统代理开启时，走代理要 2-3 秒才报
+/// 证书错误再回退直连（实测 3241ms / 2443ms）。记住上次成功的通道，
+/// 下次直接先走它，省掉每次失败等待。记忆只影响顺序，不影响兜底：
+/// 记错了也只是慢一点，另一条通道照样会试。
+fn channel_memo() -> &'static Mutex<std::collections::HashMap<String, bool>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<String, bool>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 调用方在请求成功后回报实际走通的通道，供后续请求排序
+pub fn note_channel(url: &str, via_proxy: bool) {
+    if let Ok(mut m) = channel_memo().lock() {
+        if m.len() > 256 {
+            m.clear();
+        }
+        m.insert(host_of(url), via_proxy);
+    }
+}
+
+fn prefer_proxy_first(host: &str) -> bool {
+    match channel_memo().lock() {
+        Ok(m) => m.get(host).copied().unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// 按优先级返回候选通道，供调用方做「首选失败 → 换一条通道重试」。
+///
+/// - 系统代理启用且未命中绕过清单：`[代理, 直连]`，若该主机上次是直连
+///   成功的则反转为 `[直连, 代理]`
+/// - 否则：`[直连]`
+///
+/// 为什么一定要带另一条通道兜底：百度云/闪电这类源直连 200、走代理
+/// 反而 `CERTIFICATE_VERIFY_FAILED`（代理链路证书吊销检查离线）；
+/// 桃花/精品短剧则相反，只有代理能通。
+pub fn channels_for(url: &str) -> Vec<Channel> {
+    let host = host_of(url);
+    let proxy = if need_proxy(url) { proxy_client() } else { None };
+    match proxy {
+        Some(p) => {
+            let d = Channel {
+                client: direct_client().clone(),
+                proxied: false,
+            };
+            let p = Channel {
+                client: p,
+                proxied: true,
+            };
+            if prefer_proxy_first(&host) {
+                vec![p, d]
+            } else {
+                vec![d, p]
+            }
+        }
+        None => vec![Channel {
+            client: direct_client().clone(),
+            proxied: false,
+        }],
+    }
+}
+
+/// 首选客户端：跟随系统代理；没有代理时直连。
+pub fn client_for(url: &str) -> Client {
+    channels_for(url)
+        .into_iter()
+        .next()
+        .map(|c| c.client)
+        .unwrap_or_else(|| direct_client().clone())
+}
+
+/// 只要客户端、不要通道标签的简写
+pub fn clients_for(url: &str) -> Vec<Client> {
+    channels_for(url).into_iter().map(|c| c.client).collect()
+}
+
+/// 分流策略自检：返回 (项, 值) 供设置页诊断展示
+pub fn routing_table() -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    match system_proxy() {
+        Some(p) => {
+            v.push(("系统代理".to_string(), format!("已启用 {p}")));
+            let bypass = proxy_override_list();
+            v.push((
+                "绕过清单".to_string(),
+                if bypass.is_empty() {
+                    "无".to_string()
+                } else {
+                    format!("{} 项（{}）", bypass.len(), bypass.join(";"))
+                },
+            ));
+        }
+        None => {
+            v.push(("系统代理".to_string(), "未启用，全部直连".to_string()));
+        }
+    }
+    v.push((
+        "策略".to_string(),
+        "跟随系统代理，失败回退直连；本机回环地址始终直连".to_string(),
+    ));
     v
 }
 
@@ -167,30 +428,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_proxy_hosts() {
-        assert!(need_proxy("https://ok.zuidapic.com/upload/a.jpg"));
-        assert!(need_proxy("https://img9.doubanio.com/x.jpg"));
-        assert!(!need_proxy("http://360zyzz.com/api.php/provide/vod"));
-    }
-
-    #[test]
-    fn detects_direct_hosts() {
-        assert!(prefer_direct("http://360zyzz.com/api.php/provide/vod"));
-        assert!(prefer_direct("https://api.zuidapi.com/api.php/provide/vod"));
-        assert!(!prefer_direct("https://ok.zuidapic.com/a.jpg"));
-    }
-
-    #[test]
     fn host_parsing_handles_port_and_path() {
-        assert_eq!(host_of("https://ok.zuidapic.com:8443/a/b.jpg"), "ok.zuidapic.com");
+        assert_eq!(
+            host_of("https://ok.zuidapic.com:8443/a/b.jpg"),
+            "ok.zuidapic.com"
+        );
         assert_eq!(host_of("http://360zyzz.com"), "360zyzz.com");
+        assert_eq!(host_of("thzy1.me/api.php"), "thzy1.me");
     }
 
     #[test]
-    fn routing_prefers_proxy_for_image_hosts() {
-        // 图床必须走代理，否则直连 TLS 被掐（实测 curl exit 35）
-        assert!(need_proxy("https://ok.zuidapic.com/upload/vod/x.jpg"));
-        // 同一站的 API 走直连（实测 0.544s vs 代理 1.511s）
-        assert!(prefer_direct("https://api.zuidapi.com/api.php/provide/vod"));
+    fn normalizes_plain_proxy_server() {
+        assert_eq!(
+            normalize_proxy_server("127.0.0.1:10808").as_deref(),
+            Some("http://127.0.0.1:10808")
+        );
+        assert_eq!(
+            normalize_proxy_server("  127.0.0.1:10808 ").as_deref(),
+            Some("http://127.0.0.1:10808")
+        );
+        assert_eq!(
+            normalize_proxy_server("http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(normalize_proxy_server(""), None);
+    }
+
+    #[test]
+    fn normalizes_per_scheme_proxy_server() {
+        // https 优先
+        assert_eq!(
+            normalize_proxy_server("http=1.1.1.1:8080;https=2.2.2.2:8443").as_deref(),
+            Some("http://2.2.2.2:8443")
+        );
+        // 只有 http
+        assert_eq!(
+            normalize_proxy_server("http=127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+    }
+
+    #[test]
+    fn ignores_socks_only_and_empty() {
+        assert_eq!(normalize_proxy_server("socks=127.0.0.1:10808"), None);
+        assert_eq!(
+            normalize_proxy_server("socks=127.0.0.1:10808;http=127.0.0.1:10809").as_deref(),
+            Some("http://127.0.0.1:10809")
+        );
+    }
+
+    #[test]
+    fn bypass_checks_loopback_and_overrides() {
+        let ov = vec![
+            "<local>".to_string(),
+            "localhost".to_string(),
+            "*.internal".to_string(),
+            "192.168.*".to_string(),
+        ];
+        assert!(bypass_proxy("127.0.0.1", &ov));
+        assert!(bypass_proxy("localhost", &ov));
+        // <local> 只匹配不含点的主机名，不能放行所有域名
+        assert!(bypass_proxy("nas", &ov));
+        assert!(!bypass_proxy("thzy1.me", &ov));
+        assert!(bypass_proxy("db.internal", &ov));
+        assert!(bypass_proxy("192.168.1.5", &ov));
+        assert!(!bypass_proxy("thzy1.me", &[]));
+    }
+
+    #[test]
+    fn wildcard_rules() {
+        assert!(wildcard_match("*.douban.com", "img9.douban.com"));
+        assert!(wildcard_match("192.168.*", "192.168.1.1"));
+        assert!(!wildcard_match("*.douban.com", "doubanio.com"));
+        assert!(wildcard_match("thzy1.me", "thzy1.me"));
     }
 }

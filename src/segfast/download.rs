@@ -77,7 +77,23 @@ enum Failure {
 }
 
 async fn request(url: &str) -> Result<Vec<u8>, Failure> {
-    let mut res = crate::net::client_for(url)
+    // 分片同样跟随系统代理，首选通道失败换另一条（代理/直连各有利弊，
+    // 见 src/net.rs 顶部的实测表）。
+    let mut last = Failure::Network;
+    for ch in crate::net::channels_for(url) {
+        match request_once(&ch.client, url).await {
+            Ok(data) => {
+                crate::net::note_channel(url, ch.proxied);
+                return Ok(data);
+            }
+            Err(f) => last = f,
+        }
+    }
+    Err(last)
+}
+
+async fn request_once(cli: &reqwest::Client, url: &str) -> Result<Vec<u8>, Failure> {
+    let mut res = cli
         .get(url)
         .timeout(Duration::from_secs(10))
         .send()

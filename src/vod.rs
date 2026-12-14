@@ -57,15 +57,11 @@ fn list_key(src: &Source, ac: &str, extra: &[(&str, &str)]) -> String {
     k
 }
 
-/// 单一连接复用客户端：连接池 + gzip/brotli + 激进超时
-/// 原版每请求新建 isolate 通道；这里连接复用是吞吐提升的关键之一
+/// 采集接口的 HTTP 通道由 `crate::net` 决定：跟随 Windows 系统代理，
+/// 首选通道失败再回退另一条（详见 `net.rs` 顶部的可达性实测表）。
 ///
-/// 注意：**显式 no_proxy**。reqwest 默认会读 `HTTPS_PROXY` 环境变量，
-/// 而本机该变量被别的进程污染成 10014（通不了图床），必须绕过。
-/// 需要代理的请求改由 `crate::net::client_for()` 挑客户端。
-fn client() -> &'static Client {
-    crate::net::direct_client()
-}
+/// 注意：**不能**直接用 `Client::new()` —— reqwest 默认读 `HTTPS_PROXY`
+/// 环境变量，本机该变量被别的进程污染成 10014，通不了图床/部分源。
 
 // Preserve unrelated query parameters (including their original escaping).
 // An explicit format controls both the macCMS request and the response parser.
@@ -156,7 +152,27 @@ impl ResponseBody {
 
 async fn fetch_source(src: &Source, pairs: &[(&str, &str)]) -> Result<ResponseBody, String> {
     let url = build_url(src, pairs)?;
-    let response = client()
+    let target = url.as_str();
+    let mut errors: Vec<String> = Vec::new();
+    // 候选顺序：系统代理启用时为 [代理, 直连]，否则 [直连]
+    for ch in crate::net::channels_for(target) {
+        match fetch_once(&ch.client, target, src.format).await {
+            Ok(body) => {
+                crate::net::note_channel(target, ch.proxied);
+                return Ok(body);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(if errors.is_empty() {
+        "网络错误".to_string()
+    } else {
+        errors.join("；")
+    })
+}
+
+async fn fetch_once(cli: &Client, url: &str, format: SourceFormat) -> Result<ResponseBody, String> {
+    let response = cli
         .get(url)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .send()
@@ -172,7 +188,7 @@ async fn fetch_source(src: &Source, pairs: &[(&str, &str)]) -> Result<ResponseBo
         return Err(format!("HTTP {}", response.status()));
     }
     let bytes = response.bytes().await.map_err(|_| "读取响应失败")?;
-    ResponseBody::parse(src.format, bytes.to_vec())
+    ResponseBody::parse(format, bytes.to_vec())
 }
 
 fn parse_detail(body: &ResponseBody) -> Result<Vec<Vod>, String> {
@@ -1064,23 +1080,22 @@ pub async fn bench(sources: &[Source]) -> Vec<(String, i64)> {
 /// 3. **Referer 按域名匹配**：豆瓣图床校验 `Referer: https://movie.douban.com/`，
 ///    用西瓜站的 Referer 会被 403；反过来 360 图床用豆瓣 Referer 也会失败。
 pub async fn download_image(url: &str) -> Result<Vec<u8>, String> {
-    // 分流由 net 层决定：图床域名走系统代理，其余直连。
-    // 若首选通道失败，再试另一条通道（域名归类可能因新增图床而不准）。
-    let primary = crate::net::client_for(url);
-    match fetch_image_with(url, primary).await {
-        Ok(b) => Ok(b),
-        Err(e) => {
-            let alt = if crate::net::need_proxy(url) {
-                crate::net::direct_client()
-            } else {
-                match crate::net::proxy_client() {
-                    Some(c) => c,
-                    None => return Err(e),
+    // 分流由 net 层决定：跟随系统代理，失败回退另一条通道。
+    let mut first_err: Option<String> = None;
+    for ch in crate::net::channels_for(url) {
+        match fetch_image_with(url, &ch.client).await {
+            Ok(b) => {
+                crate::net::note_channel(url, ch.proxied);
+                return Ok(b);
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
-            };
-            fetch_image_with(url, alt).await.map_err(|_| e)
+            }
         }
     }
+    Err(first_err.unwrap_or_else(|| "下载失败".into()))
 }
 
 async fn fetch_image_with(url: &str, cli: &Client) -> Result<Vec<u8>, String> {

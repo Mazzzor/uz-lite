@@ -79,27 +79,39 @@ fn decode_response(text: &str) -> Result<(Url, bool), String> {
 }
 
 async fn get(target: &str) -> Result<reqwest::Response, String> {
-    crate::net::client_for(target)
-        .get(target)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "请求超时"
-            } else {
-                "请求失败"
+    // 跟随系统代理，首选通道失败回退另一条（见 src/net.rs）
+    let mut last_err: Option<String> = None;
+    for ch in crate::net::channels_for(target) {
+        match ch
+            .client
+            .get(target)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                crate::net::note_channel(target, ch.proxied);
+                return r.error_for_status().map_err(|e| {
+                    format!(
+                        "HTTP {}",
+                        e.status().map(|s| s.as_u16()).unwrap_or_default()
+                    )
+                });
             }
-            .to_owned()
-        })?
-        .error_for_status()
-        .map_err(|e| {
-            format!(
-                "HTTP {}",
-                e.status().map(|s| s.as_u16()).unwrap_or_default()
-            )
-        })
+            Err(e) => {
+                last_err = Some(
+                    if e.is_timeout() {
+                        "请求超时"
+                    } else {
+                        "请求失败"
+                    }
+                    .to_owned(),
+                );
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "请求失败".to_owned()))
 }
 
 async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<String, String> {

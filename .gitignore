@@ -4,6 +4,7 @@
 # 成品输出目录：只放行最新发布 exe，其余历史版本不进版本库
 /dist/*
 !/dist/UZLite-1.8.4.exe
+!/dist/UZLite-1.8.5.exe
 
 # 诊断截图（每次跑 UI 测试都会生成一批）
 /shots/

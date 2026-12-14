@@ -351,3 +351,52 @@ function apply(e) {
 bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 `XG_TEST_REPORT.md`（xg_test_server）。同时修掉了覆盖矩阵里对
 已不存在的 `tests/diag_blank.py` 的引用。
+
+## 1.8.5（2026-12-14）：视频源请求跟随 Windows 系统代理
+
+### 用户反馈
+
+开 v2rayN 后浏览器能访问的视频源，应用里「源管理 → 测试」仍然失败。
+
+### 根因（E1-E3，三处都让源请求强制直连）
+
+| ID | 位置 | 问题 |
+| --- | --- | --- |
+| E1 | `src/vod.rs:66-68`（旧） | `fn client()` 硬编码 `net::direct_client()`（带 `.no_proxy()`），列表/搜索/详情/测速/测试源永远直连 |
+| E2 | `src/net.rs:45-51,139-146`（旧） | `client_for()` 只在命中 5 个写死图床域名时才走代理，用户源域名不在清单里 |
+| E3 | `src/net.rs:59-69`（旧） | 系统代理探测是硬猜 7 个端口的 TCP 连接，**不读注册表**；探到了也只给图床用 |
+
+实测（2026-12-14，`netdiag`，native-tls/SChannel）：
+
+| 源 | 直连 | 系统代理 127.0.0.1:10808 |
+| --- | --- | --- |
+| 桃花 `thzy1.me` | `10054`（46ms） | **200** |
+| 精品短剧 `jp98.vip` | `10054`（258ms） | **200** |
+| 百度云 `api.apibdzy.com` | **200** | 证书错（`CERTIFICATE_VERIFY_FAILED`） |
+| 闪电 `caiji.shandianzy.vip` | **200** | 证书错 |
+| 360zy `360zyzz.com` | 200 | 200 |
+
+### 改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/net.rs` | 重写：`RegGetValueW` 读 `ProxyEnable`/`ProxyServer`/`ProxyOverride`；`channels_for()` 返回候选通道 `[首选, 另一条]`；`note_channel()` 记忆每主机上次成功通道；移除域名白名单与端口硬猜 |
+| `src/vod.rs` | `fetch_source` / `download_image` 改用 `channels_for` 逐通道重试；删掉 `fn client()` |
+| `src/parseapi.rs` / `src/segfast/download.rs` | `get()` / `request()` 同样改为逐通道重试 |
+| `src/main.rs` | `net_probe` 报实际成功通道；`net_routing` 直接返回新元组 |
+| `src/bin/netdiag.rs` | 新增诊断二进制：打印系统代理状态，逐 URL 对比 代理/直连/应用路径（含通道记忆第二轮） |
+| `Cargo.toml` | `windows-sys` features 加 `Win32_System_Registry`；版本 1.8.4 -> 1.8.5 |
+| `tauri.conf.json` / `tests/desktop_smoke.py` | 版本号 1.8.5 |
+| `NET_ROUTING.md` / `README.md` | 旧「按域名分流」结论标注已废弃，补 1.8.5 策略与实测 |
+
+备份：改前 `net.rs`（196 行）在 git 历史 `710f5f2` 可完整取回。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test --offline` | 78 passed（net 层 6 个测试：主机解析 / ProxyServer 两种格式 / socks 忽略 / 绕过清单 / 通配） |
+| `netdiag`（v2rayN 开，注册表 ProxyEnable=1） | 5 个源全部 OK；读出 `http://127.0.0.1:10808` + 23 项绕过清单 |
+| 通道记忆 | 百度云第 1 次 4304ms → 第 2 次 672ms；闪电 4961ms → 1915ms |
+| `verify.ps1` 全链路 | exit=0（78 passed / ux_flow 45 tests / 12 PASS / 10 PASS / seg_e2e 10 通过 0 失败） |
+| `dist/UZLite-1.8.5.exe` | md5 `d9a6263ab4130fdf09e08ecf9a1ea493`，与 `target/release/uzlite.exe` 一致 |
