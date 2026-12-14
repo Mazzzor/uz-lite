@@ -54,12 +54,16 @@ pub fn read_error() -> Option<String> {
 }
 
 fn with_mut<R>(f: impl FnOnce(&mut AppState) -> R) -> Result<R, String> {
+    try_mut(|s| Ok(f(s)))
+}
+
+fn try_mut<R>(f: impl FnOnce(&mut AppState) -> Result<R, String>) -> Result<R, String> {
     if let Some(error) = read_error() {
         return Err(error);
     }
     let mut state = STATE.get().unwrap().lock().unwrap();
     let mut next = state.clone();
-    let result = f(&mut next);
+    let result = f(&mut next)?;
     persist(&next).map_err(|e| format!("无法保存个人数据：{e}"))?;
     *state = next;
     Ok(result)
@@ -101,7 +105,34 @@ pub fn set_sources(mut sources: Vec<crate::model::Source>) -> Result<(), String>
     for (i, source) in sources.iter_mut().enumerate() {
         source.weight = i as i32;
     }
-    with_mut(|s| s.sources = sources)
+    try_mut(|s| {
+        validate_sources(s, &sources)?;
+        s.sources = sources;
+        Ok(())
+    })
+}
+
+fn validate_sources(state: &AppState, sources: &[crate::model::Source]) -> Result<(), String> {
+    use std::collections::HashSet;
+    let mut names = HashSet::new();
+    let mut endpoints = std::collections::HashMap::new();
+    for src in sources {
+        if src.name.trim().is_empty() || src.name.contains('|') || !names.insert(&src.name) {
+            return Err("视频源标识无效或重复".into());
+        }
+        let old = state.sources.iter().find(|s| s.name == src.name);
+        let unchanged = old.is_some_and(|s| s.api == src.api && s.format == src.format);
+        if !unchanged && state.history.iter().chain(&state.favorites).any(|r| r.source == src.name) {
+            return Err("该标识已关联历史或收藏，请用新标识另建视频源，避免记录串片".into());
+        }
+        let key = crate::tvbox::site_key(&src.api, src.format);
+        // Existing duplicate rows may be disabled or removed, never added.
+        let previously_unchanged = endpoints.insert(key, unchanged);
+        if previously_unchanged.is_some_and(|prior| !prior || !unchanged) {
+            return Err("已存在相同地址和格式的视频源".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn add_favorite(r: crate::model::Record) -> Result<(), String> {
@@ -199,9 +230,11 @@ pub fn replace_all(
     sources: Vec<crate::model::Source>,
     parses: Vec<crate::model::ParseApi>,
 ) -> Result<(), String> {
-    with_mut(|s| {
+    try_mut(|s| {
+        validate_sources(s, &sources)?;
         s.sources = sources;
         s.parses = parses;
+        Ok(())
     })?;
     crate::vod::invalidate_caches();
     Ok(())

@@ -58,7 +58,7 @@ pub fn parse_tvbox(text: &str) -> Result<TvBoxConfig, String> {
 
 // 同一个采集地址可以通过 at 参数分别返回 JSON 和 XML。
 // 无格式提示的旧版自动源仍按默认 JSON 接口去重。
-fn site_key(api: &str, format: SourceFormat) -> (String, SourceFormat) {
+pub(crate) fn site_key(api: &str, format: SourceFormat) -> (String, SourceFormat) {
     let effective = match format {
         SourceFormat::Auto if SourceFormat::hint(api) == SourceFormat::Xml => SourceFormat::Xml,
         SourceFormat::Auto => SourceFormat::Json,
@@ -99,6 +99,7 @@ pub fn import_into(state: &mut AppState, cfg: &TvBoxConfig) -> ImportReport {
     let mut seen_names: std::collections::HashSet<String> =
         state.sources.iter().map(|s| s.name.clone()).collect();
 
+    seen_names.extend(state.history.iter().chain(&state.favorites).map(|r| r.source.clone()));
     for s in &cfg.sites {
         match usable(s) {
             Ok(()) => {

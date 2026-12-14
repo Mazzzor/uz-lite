@@ -79,7 +79,7 @@ function sourceEditor(current, sources, commit) {
       name = base;
       for (let n=2; sources.some(s => s.name === name); n++) name = base + '-' + n;
     }
-    if (!current && sources.some(s => s.api === api && (s.format || 'auto') === picker.value)) {
+    if (sources.some(s => s !== current && s.api === api && (s.format || 'auto') === picker.value)) {
       message.textContent = '已存在相同地址和格式的视频源。';
       return;
     }

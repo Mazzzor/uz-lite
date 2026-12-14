@@ -188,7 +188,7 @@ fn reorder_sources(order: Vec<String>) -> Result<(), String> {
 #[tauri::command]
 async fn test_source(source_name: String) -> (bool, i64, usize, String) {
     let state = store::get_state();
-    let s = match state.sources.iter().find(|x| x.name == source_name) {
+    let s = match state.sources.iter().find(|x| x.enabled && x.name == source_name) {
         Some(s) => s.clone(),
         None => return (false, -1, 0, "源不存在".into()),
     };
@@ -285,7 +285,7 @@ async fn home(source_name: Option<String>) -> Vec<VodView> {
 #[tauri::command]
 async fn browse(source_name: String, type_id: String, page: u32) -> serde_json::Value {
     let state = store::get_state();
-    let Some(s) = state.sources.iter().find(|x| x.name == source_name) else {
+    let Some(s) = state.sources.iter().find(|x| x.enabled && x.name == source_name) else {
         return serde_json::json!({
             "items": [], "total": 0, "pagecount": 0, "page": page.max(1),
             "error": format!("源 {} 不存在", source_name)
@@ -313,7 +313,7 @@ async fn classes(source_name: String) -> Result<Vec<VodClass>, String> {
     let source = state
         .sources
         .iter()
-        .find(|s| s.name == source_name)
+        .find(|s| s.enabled && s.name == source_name)
         .ok_or("视频源不存在")?;
     // 用 live_classes 而不是 try_classes：分类接口给的列表包含大量
     // 「点进去是空白」的分类（父分类、或源站根本没数据的分类）。
@@ -325,14 +325,14 @@ async fn classes(source_name: String) -> Result<Vec<VodClass>, String> {
 #[tauri::command]
 async fn detail(source_name: String, id: String) -> Option<model::Vod> {
     let state = store::get_state();
-    let s = state.sources.iter().find(|s| s.name == source_name)?;
+    let s = state.sources.iter().find(|s| s.enabled && s.name == source_name)?;
     vod::detail(s, &id).await.map(|(v, _)| v)
 }
 
 #[tauri::command]
 async fn play_lines(source_name: String, id: String) -> Vec<PlayLine> {
     let state = store::get_state();
-    let s = match state.sources.iter().find(|s| s.name == source_name) {
+    let s = match state.sources.iter().find(|s| s.enabled && s.name == source_name) {
         Some(s) => s,
         None => return vec![],
     };

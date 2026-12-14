@@ -95,6 +95,10 @@ fn build_url(src: &Source, pairs: &[(&str, &str)]) -> Result<url::Url, String> {
             had_at = true;
             continue;
         }
+        // A pasted result URL must not constrain other catalog operations.
+        if ["ac", "pg", "wd", "ids", "t", "type_id"].iter().any(|k| key.eq_ignore_ascii_case(k)) {
+            continue;
+        }
         if !pairs.iter().any(|(k, _)| key.eq_ignore_ascii_case(k)) {
             query.push(part.to_owned());
         }
@@ -210,6 +214,7 @@ fn parse_detail(body: &ResponseBody) -> Result<Vec<Vod>, String> {
     // 详情只需 list；不要因无关的 code/total/pagecount 类型或空 class 拒绝整页。
     #[derive(serde::Deserialize)]
     struct DetailPage {
+        #[serde(deserialize_with = "crate::parse::null_vec")]
         list: Vec<Vod>,
     }
     serde_json::from_slice::<DetailPage>(&body.bytes)
@@ -337,6 +342,20 @@ async fn fetch_cards(
     let mut pairs: Vec<(&str, &str)> = vec![("ac", ac_real)];
     pairs.extend_from_slice(extra);
     let b = fetch_source(src, &pairs).await?;
+    if b.format == SourceFormat::Json && extra.iter().any(|(k, _)| *k == "wd") {
+        #[derive(serde::Deserialize)]
+        struct Status {
+            #[serde(default)] msg: serde_json::Value,
+            #[serde(default)] message: serde_json::Value,
+        }
+        if let Ok(status) = serde_json::from_slice::<Status>(&b.bytes) {
+            for msg in [&status.msg, &status.message].into_iter().filter_map(|s| s.as_str()) {
+                if matches!(msg.trim(), "暂不支持搜索" | "不支持搜索" | "搜索功能已关闭" | "暂未开放搜索") {
+                    return Err(NO_SEARCH.into());
+                }
+            }
+        }
+    }
     let page = parse_cards(&src.name, &b, limit)?;
     // 缓存完整结果（未截断前的 limit 结果，足够复用）
     list_cache().put(key, page.items.clone());

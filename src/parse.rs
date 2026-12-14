@@ -31,6 +31,9 @@ fn text<'de: 'a, 'a, D: serde::Deserializer<'de>>(d: D) -> Result<Cow<'a, str>, 
         fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
             Ok(Cow::Owned(v.to_owned()))
         }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(""))
+        }
         fn visit_unit<E>(self) -> Result<Self::Value, E> {
             Ok(Cow::Borrowed(""))
         }
@@ -112,12 +115,28 @@ where
 }
 
 // 部分源以 null 表示无列表或无分类，与缺少字段、空数组等价。
-fn null_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+pub(crate) fn null_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+    // serde buffers one record at a time; borrowed fields remain borrowed.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Row<U> {
+        Valid(U),
+        Invalid(serde::de::IgnoredAny),
+    }
+    let rows = Option::<Vec<Row<T>>>::deserialize(d)?.unwrap_or_default();
+    let count = rows.len();
+    let valid: Vec<T> = rows.into_iter().filter_map(|row| match row {
+        Row::Valid(value) => Some(value),
+        Row::Invalid(_) => None,
+    }).collect();
+    if count != 0 && valid.is_empty() {
+        return Err(serde::de::Error::custom("没有可解析的记录"));
+    }
+    Ok(valid)
 }
 
 /// 分类（借用）
@@ -143,7 +162,20 @@ pub struct ClassResp<'a> {
 
 /// 从字节流解析列表页
 pub fn parse_list(bytes: &[u8]) -> Result<ListResp<'_>, serde_json::Error> {
-    serde_json::from_slice(bytes)
+    #[derive(Deserialize)]
+    struct FastList<'a> {
+        #[serde(borrow, default)]
+        list: Vec<CardBorrow<'a>>,
+        #[serde(default, deserialize_with = "de_u64")]
+        total: u64,
+        #[serde(default, deserialize_with = "de_u64")]
+        pagecount: u64,
+    }
+    // Only pay for row isolation if the ordinary borrowed parse fails.
+    match serde_json::from_slice::<FastList<'_>>(bytes) {
+        Ok(r) => Ok(ListResp { list: r.list, total: r.total, pagecount: r.pagecount }),
+        Err(_) => serde_json::from_slice(bytes),
+    }
 }
 
 /// 从字节流解析分类

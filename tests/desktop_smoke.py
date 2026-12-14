@@ -73,7 +73,21 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path.startswith('/case/'):
+            item = dict(vod_id=42, vod_name='正常影片')
+            payload = {
+                'denied': dict(code=0, msg='暂不支持搜索', list=[]),
+                'bad': dict(list=[item, None]),
+                'bool': dict(list=[item, dict(vod_id=43, vod_name='另一部', vod_pic=False)]),
+            }[path.split('/')[-1]]
+            data = json.dumps(payload, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == '/api.php/provide/vod':
+            self.server.catalog_requests.append(self.path)
             # Both formats share the endpoint, category ID, movie ID and episode number.
             query = parse_qs(urlsplit(self.path).query)
             fmt = query.get('at',[''])[0]
@@ -227,7 +241,7 @@ def launch(pw, base, test, *, empty=False):
             else:
                 p.wait_for_selector('#grid .card:not(.skeleton)')
                 assert p.inner_text('#grid .name') == '本地演示'
-            assert p.evaluate("invoke('version')") == '1.8.13'
+            assert p.evaluate("invoke('version')") == '1.8.14'
             test(p)
             assert not errors, errors
         except Exception:
@@ -536,12 +550,67 @@ def clean_start(pw, base, api):
     print('PASS damaged settings stay protected without loading any default sources')
 
 
+def mixed_audit(p, server):
+    mixed_formats(p, server.server_port)
+    ev = p.evaluate
+    ev("""async()=>{for(const r of (await invoke('get_state')).history)
+        await invoke('add_favorite',{r});
+        STATE.favorites=(await invoke('get_state')).favorites}""")
+    assert ev("STATE.favorites.length") == 2
+    p.click('nav [data-nav=settings]')
+    p.click('#srcs [data-en="1"]')
+    p.wait_for_function("!STATE.sources[1].enabled")
+    server.catalog_requests.clear()
+    p.click('nav [data-nav=fav]')
+    p.click('#view [data-src=dual_2]')
+    assert ev("""async()=>{const a={sourceName:'dual_2',id:'42'};
+        return [(await invoke('home',a)).length,await invoke('detail',a),
+                (await invoke('play_lines',a)).length]}""") == [0, None, 0]
+    assert not server.catalog_requests and not p.locator('#play-btn').count()
+    print('PASS disabled favorite, detail, home and playback: zero source requests')
+    p.click('nav [data-nav=settings]')
+    p.click('#srcs [data-edit="1"]')
+    p.select_option('dialog [name=format]', 'json')
+    p.click('dialog [type=submit]')
+    p.wait_for_function("document.querySelector('dialog .error').innerText.includes('相同')")
+    p.fill('dialog [name=api]', f'http://127.0.0.1:{server.server_port}/case/bad')
+    p.click('dialog [type=submit]')
+    p.wait_for_function("document.querySelector('dialog .error').innerText.includes('关联')")
+    p.click('#source-cancel')
+    p.click('#srcs [data-en="1"]')
+    p.wait_for_function("STATE.sources[1].enabled")
+    assert ev("""async()=> (await Promise.all(STATE.favorites.map(async x=>
+        (await invoke('detail',{sourceName:x.source,id:x.id})).vod_name===x.name))).every(Boolean)""")
+    assert ev("""async()=>{let text=await invoke('export_tvbox');
+        await invoke('set_sources',{sources:[]});
+        return (await invoke('import_tvbox',{text})).added}""") == 2
+    assert ev("async()=> (await invoke('get_state')).sources.every(s=>!['dual','dual_2'].includes(s.name))")
+    print('PASS duplicate edit, linked edit, re-enable, export/import and reserved identifiers')
+    server.catalog_requests.clear()
+    assert ev("""async()=>{let s=(await invoke('get_state')).sources[0];
+        s.api+='?ac=detail&ids=99&wd=old&t=7&type_id=8&pg=4&token=keep';
+        await invoke('set_sources',{sources:[s]});
+        return (await invoke('home',{sourceName:s.name})).length}""") == 1
+    assert parse_qs(urlsplit(server.catalog_requests[-1]).query) == dict(
+        token=['keep'], at=['json'], ac=['videolist'], pg=['1'])
+    for case, count in [('bad',1),('bool',2),('denied',0)]:
+        api = f'http://127.0.0.1:{server.server_port}/case/{case}'
+        result = ev("""async api=>{
+            await invoke('set_sources',{sources:[{name:'tmp',api,format:'json',enabled:true}]});
+            const items=api.endsWith('denied')?await invoke('search',{sourceName:'tmp',wd:'test'}):
+                await invoke('home',{sourceName:'tmp'});
+            return [items.length,await invoke('search_unsupported')]}""", api)
+        assert result == [count, ['tmp'] if case == 'denied' else []], result
+    print('PASS clean query, isolated malformed JSON rows, boolean fields and JSON search denial')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='uz-smoke-',ignore_cleanup_errors=True) as temp:
         base = Path(temp)
         path = base/'UZLite/state.json'
         path.parent.mkdir()
         with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
+            server.catalog_requests = []
             server.video = make_clip(base/'clip.webm')
             threading.Thread(target=server.serve_forever,daemon=True).start()
             source = dict(name='demo',api=f'http://127.0.0.1:{server.server_port}/cms',enabled=True)
@@ -553,7 +622,7 @@ def main():
                 with sync_playwright() as pw:
                     mixed = base/'mixed'
                     mixed.mkdir()
-                    launch(pw,mixed,lambda p: mixed_formats(p,server.server_port),empty=True)
+                    launch(pw,mixed,lambda p: mixed_audit(p,server),empty=True)
                     clean_start(pw,base/'clean',source['api'])
                     launch(pw,base,watch)
                     saved = json.loads(path.read_text(encoding='utf-8'))

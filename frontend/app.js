@@ -1005,7 +1005,15 @@ function refreshResume() {
     ? '▶ 继续播放 ' + library.episode(recent) : '▶ 立即播放';
 }
 
+function sourceAvailable(v) {
+  const source = STATE.sources.find(s => s.name === v.source);
+  if (source?.enabled) return true;
+  toast(source ? '视频源已停用，请先在设置中启用' : '原视频源已删除，无法打开这条记录');
+  return false;
+}
+
 async function openDetail(v) {
+  if (!sourceAvailable(v)) return;
   const view = $('#view');
   const previous = currentView;
   const focus = document.activeElement;
@@ -1071,6 +1079,7 @@ async function openDetail(v) {
 }
 
 async function openPlayer(v, title, record = library.recent(v)) {
+  if (!sourceAvailable(v)) return;
   const session = ++playerSeq;
   episodeControls.clear();
   if (playback) stopMedia();
