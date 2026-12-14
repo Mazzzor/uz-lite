@@ -12,12 +12,24 @@ let viewSeq = 0;
 let catalogSeq = 0;
 let playerSeq = 0;
 let playback = null;
+// 当前集原始播放地址。与 playback 分开保存：线路加载中/解析中/失败回退时 playback 会被重建或清空，
+// 但「复制链接」仍应拿到用户刚点的那一集的地址。
+let playerSrc = '';
 let episodeControls;
 let detailItem = null;
 let returnFocus = null;
 
 function sourceCount() {
   $('#src-count').textContent = `已启用 ${STATE.sources.filter(s => s.enabled).length} 个源`;
+}
+
+// 「复制链接」按钮只在知道当前集地址后可用：加载中保持禁用，避免点了收到「没有可复制链接」的误导提示。
+function setCopySource(url) {
+  playerSrc = url || '';
+  const btn = $('#p-copy');
+  if (!btn) return;
+  btn.disabled = !playerSrc;
+  btn.title = playerSrc ? '复制当前集播放线路的 m3u8 链接' : '播放线路还在加载…';
 }
 
 function bindFavorite(button, item) {
@@ -1000,6 +1012,7 @@ async function openPlayer(v, title, record = library.recent(v)) {
   const session = ++playerSeq;
   episodeControls.clear();
   if (playback) stopMedia();
+  setCopySource('');
   returnFocus = document.activeElement;
   playerCtx = v;
   playerTitle = (title || v.name || '').replace(/\s{2,}/g, ' ').trim();
@@ -1010,8 +1023,8 @@ async function openPlayer(v, title, record = library.recent(v)) {
   $('#p-title').textContent = playerTitle;
   bindFavorite($('#p-fav'), v);
   $('#p-copy').onclick = async () => {
-    const url = playback?.src || '';
-    if (!url) { toast('当前没有可复制的播放链接'); return; }
+    const url = playback?.src || playerSrc;
+    if (!url) { toast('播放线路还在加载，请稍候再复制'); return; }
     try {
       await navigator.clipboard.writeText(url);
       toast(/\.m3u8(\?|$)/i.test(url) ? '已复制当集 m3u8 链接' : '已复制当集播放链接');
@@ -1063,6 +1076,7 @@ async function openPlayer(v, title, record = library.recent(v)) {
     if (selected >= 0) select(selected, resume);
     else {
       stopMedia();
+      setCopySource('');
       $('.episodes-wrap').classList.remove('solo');
       $('#episodes').classList.remove('collapsed');
       $('#ep-toggle').textContent = '收起';
@@ -1243,6 +1257,7 @@ async function playURL(original, title, line, resume) {
   const video = $('#video');
   const position = resume ?? library.progress(playerCtx, title);
   playback = { title, line, src: original, resume: position, started: false, savedAt: 0, last: null };
+  setCopySource(original);
   // 换集必须清掉上一集的模糊背景，否则会残留上一个画面的残影
   const stageEl = video.closest('.stage');
   if (stageEl) { stageEl.classList.remove('pillarbox'); stageEl.style.removeProperty('--poster'); }
@@ -1301,13 +1316,26 @@ function loadMedia(original, parsed) {
   }
 
   // 限制首帧等待时间，不能因为解析返回 200 就一直等待坏清单或分片。
-  // 解析线路只等 5 秒：实测解析接口返回的坏清单会拖满等待时间，用户看到的是十几秒卡住后还要再缓冲一轮。
-  playback.startupTimer = setTimeout(fail, parsed ? 5000 : 35000);
+  // 只给固定 5 秒会把"还在正常下载分片、只是起播慢"的解析线路判死：用户看到画面或
+  // 预加载已经有进展，却突然收到「解析线路不可用，已切回原线路」。改成停顿看门狗：
+  // 5 秒没有任何数据进展才回退，有进展就续命；整条解析线路最多等 20 秒，届时仍未起播同样回退。
+  const stall = parsed ? 5000 : 35000;
+  const deadline = performance.now() + (parsed ? 20000 : 35000);
+  let waitingTap = false;
+  const arm = () => {
+    if (seq !== playSeq || waitingTap) return;
+    clearTimeout(playback.startupTimer);
+    playback.startupTimer = setTimeout(fail, Math.max(0, Math.min(stall, deadline - performance.now())));
+  };
+  // 只有真实数据进展才续命：清单解析成功不算（实测坏清单也能过清单校验，却拉不到可用分片）。
+  const alive = () => { if (seq === playSeq && parsed && !waitingTap) arm(); };
+  arm();
   function start() {
     if (seq !== playSeq) return;
     video.play().catch(err => {
       if (seq !== playSeq) return;
       if (err.name === 'NotAllowedError') {
+        waitingTap = true;
         clearTimeout(playback.startupTimer);
         showStage('点一下画面开始播放', false);
       } else if (err.name !== 'AbortError') fail();
@@ -1323,6 +1351,7 @@ function loadMedia(original, parsed) {
   };
   video.oncanplay = () => {
     if (seq !== playSeq) return;
+    alive();
     if (!$('#stage-msg').classList.contains('tappable')) hideStage();
     refreshPoster(video);
   };
@@ -1392,6 +1421,11 @@ function loadMedia(original, parsed) {
     stream.on(window.Hls.Events.ERROR, (_event, data) => {
       if (data.fatal) fail();
     });
+    // 分片真正下载/入缓冲才算「有进展」，用来给起播看门狗续命。
+    for (const name of ['FRAG_LOADED', 'FRAG_BUFFERED']) {
+      const ev = window.Hls.Events[name];
+      if (ev) stream.on(ev, alive);
+    }
     stream.loadSource(url);
     if (seq === playSeq) stream.attachMedia(video);
   } catch { fail(); }
@@ -1897,6 +1931,7 @@ function closePlayer() {
   ++playerSeq;
   episodeControls.clear();
   stopMedia();
+  setCopySource('');
   playerCtx = null;
   $('#p-line').onchange = null;
   PL.el.classList.remove('webfs');

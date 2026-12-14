@@ -348,13 +348,14 @@ class Flows(unittest.TestCase):
           window.Hls=class {
             static isSupported(){return true}
             static DefaultConfig={loader:class {}};
-            static Events={MANIFEST_PARSED:'parsed',LEVEL_LOADED:'level',ERROR:'error'};
+            static Events={MANIFEST_PARSED:'parsed',LEVEL_LOADED:'level',ERROR:'error',FRAG_LOADED:'fragloaded',FRAG_BUFFERED:'fragbuffered'};
             static ErrorTypes={NETWORK_ERROR:'network',MEDIA_ERROR:'media'};
             constructor(options){this.options=options;this.handlers={};loads.push(this)}
             on(event,handler){this.handlers[event]=handler}
             attachMedia(v){this.v=v}
             loadSource(url){this.url=url}
             parsed(){this.handlers.parsed()}
+            frag(){this.handlers.fragloaded?.()}
             fail(){this.handlers.error(null,{fatal:true,type:'network',details:'manifestLoadError'})}
             startLoad(){this.retries=(this.retries||0)+1}
             destroy(){this.destroyed=true}
@@ -451,6 +452,31 @@ class Flows(unittest.TestCase):
         self.p.clock.fast_forward(6000)
         self.assertTrue(self.js("loads.length===2 && loads[1].url.includes('ep1.M3U8')"))
 
+    def test_parser_slow_but_loading_is_not_killed_at_5s(self):
+        self.use_parser()
+        self.click(".card")
+        self.p.clock.install()
+        self.click("#play-btn")
+        self.p.clock.fast_forward(4000)
+        self.assertTrue(self.js("loads.length===1"))
+        self.js("loads[0].frag()")            # 分片已下载/入缓冲 = 真实进展
+        self.p.clock.fast_forward(4000)       # 累计 8s，超过旧的固定 5s
+        self.assertTrue(self.js("loads.length===1 && !loads[0].destroyed"))
+        self.js("loads[0].parsed(); PL.video.dispatchEvent(new Event('playing'))")
+        self.p.clock.fast_forward(30000)
+        self.assertTrue(self.js("loads.length===1 && loads[0].url===resolveSample().url"))
+
+    def test_parser_progress_still_bounded_by_total_wait(self):
+        self.use_parser()
+        self.click(".card")
+        self.p.clock.install()
+        self.click("#play-btn")
+        for _ in range(5):                    # 每 4s 都有进展，但总是不起播
+            self.p.clock.fast_forward(4000)
+            if self.js("loads.length===1"):
+                self.js("loads[0].frag()")
+        self.assertTrue(self.js("loads.length===2 && loads[1].url.includes('ep5.M3U8')"))
+
     def test_open_and_remove_favorite(self):
         self.nav("fav")
         self.click(".card")
@@ -511,6 +537,32 @@ class Flows(unittest.TestCase):
         self.play()
         self.click('#p-copy')
         self.assertEqual(self.js('window.copied'), 'https://mock.invalid/ep5.M3U8?sig=a&b=1')
+
+    def test_copy_disabled_until_episode_link_known(self):
+        self.js("window.slow=true")
+        self.click(".card")
+        self.click("#play-btn")
+        self.assertTrue(self.js("$('#p-copy').disabled"))
+        self.p.wait_for_function("!$('#p-copy').disabled")
+        self.js("Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>{window.copied=t}},configurable:true})")
+        self.click('#p-copy')
+        self.assertEqual(self.js('window.copied'), 'https://mock.invalid/ep5.mp4')
+
+    def test_copy_still_works_after_playback_failed(self):
+        self.use_parser()
+        self.js("Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>{window.copied=t}},configurable:true})")
+        self.play()
+        self.js("loads[0].parsed(); loads[0].fail(); loads[1].fail()")
+        self.assertIn("播放失败", self.p.inner_text("#stage-text"))
+        self.assertTrue(self.js("!playback && playerSrc.includes('ep5.M3U8')"))
+        self.click('#p-copy')
+        self.assertEqual(self.js('window.copied'), 'https://mock.invalid/ep5.M3U8?sig=a&b=1')
+
+    def test_copy_cleared_on_close_and_unmatched_line(self):
+        self.play()
+        self.assertTrue(self.js("!$('#p-copy').disabled && playerSrc==='https://mock.invalid/ep5.mp4'"))
+        self.click('#p-back')
+        self.assertTrue(self.js("!playerSrc && $('#p-copy').disabled"))
 
     def test_history_resumes_exact_episode(self):
         self.nav("history")

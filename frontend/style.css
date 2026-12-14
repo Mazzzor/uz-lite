@@ -156,6 +156,7 @@ main{flex:1;padding:24px;max-width:1600px;width:100%;margin:0 auto}
 .player-bar button,.player-bar select{background:#1c2430;border:1px solid #2a3543;border-radius:8px;
   padding:7px 13px;font-size:13px;transition:.15s}
 .player-bar button:hover,.player-bar select:hover{border-color:var(--accent)}
+.player-bar button:disabled{opacity:.4;cursor:not-allowed;border-color:#2a3543}
 .player-bar #p-title{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;font-size:14px}
 .speed{display:flex;gap:3px}

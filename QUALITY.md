@@ -441,3 +441,42 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 ### 踩坑（测试环境）
 
 - 孤儿 `msedgewebview2` 进程持有 `com.uz.lite\EBWebView` 时，新启动报 `HRESULT 0x8007139F`、退出码 `3221226505`（`seg_e2e` 未设 `WEBVIEW2_USER_DATA_FOLDER` 故中招）。修法：杀掉命令行含 `com.uz.lite` 的 msedgewebview2 进程后重跑。
+
+## 1.8.7（2026-12-14）：解析线路看门狗、复制链接可用性
+
+### 用户反馈
+
+1. 有时候画面/预加载明明已经加载了一些，却突然跳出提示说解析失败。
+2. 点「复制链接」提示「当前没有可复制的播放链接」。
+
+### 根因（E1-E3）
+
+| ID | 位置 | 问题 |
+| --- | --- | --- |
+| E1 | `frontend/app.js:1305`（1.8.6） | 解析线路用**固定 5 秒**首帧等待：`setTimeout(fail, parsed ? 5000 : 35000)`，只在 `video.onplaying` 清除。慢源分片已在正常下载（预加载条有进度、可能已有画面），但首帧超过 5 秒就被判死并回退，弹出「解析线路不可用，已切回原线路」。实测桃花原线路自身起播约 15 秒，5 秒窗口对任何被解析过的慢源都不成立 |
+| E2 | `frontend/app.js:1012-1014`（1.8.6） | 复制只读 `playback?.src`。`stopMedia()` 会把 `playback` 置 null：`play_lines` 请求期间、线路未匹配到剧集、播放彻底失败之后都会命中，此时点复制就是「当前没有可复制的播放链接」 |
+| E3 | `frontend/app.js:1002` / `:1065` / `:1293` | 上述三处 `stopMedia()` 都没有单独保留「用户刚点的那一集原始地址」，所以连回退/失败后想复制原始链接都拿不到 |
+
+### 改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `frontend/app.js:1318-1343` | 固定 5 秒改为**停顿看门狗**：解析线路 5 秒没有任何真实进展才回退；分片下载/入缓冲（`FRAG_LOADED` / `FRAG_BUFFERED`）、`video.oncanplay` 都算进展并续命；整条解析线路最长等 20 秒，到期仍未起播同样回退。原线路维持 35 秒不变。`NotAllowedError`（自动播放被拒）置 `waitingTap`，不再被看门狗误杀 |
+| `frontend/app.js:1424-1428` | HLS 实例注册 `FRAG_LOADED` / `FRAG_BUFFERED` 进展事件（按 `Hls.Events` 是否存在判断，兼容旧/裁剪版 hls.js） |
+| `frontend/app.js:17` / `:27-33` | 新增 `playerSrc` 与 `setCopySource()`：单独保存当前集原始地址，并同步复制按钮可用状态 |
+| `frontend/app.js:1025` / `:1015` / `:1079` / `:1260` / `:1934` | 复制读 `playback?.src \|\| playerSrc`；进入播放器、切到无匹配剧集、退出播放器时清空；`playURL` 一拿到地址就置位并解禁按钮 |
+| `frontend/index.html` / `style.css` | 复制按钮禁用态样式（`.player-bar button:disabled`） |
+| `tests/ux_flow.py` | 新增 5 个用例：慢但持续下载的解析线路不被 5 秒误杀、持续有进展仍受 20 秒总上限约束、地址未知前复制按钮禁用、播放彻底失败后仍可复制原始链接、退出播放器后清空 |
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `tests/ux_flow.py` | 53 passed（原 48 + 新增 5） |
+| `verify.ps1` 全链路 | exit=0（78 passed + main 1 / ux_flow 53 / desktop_smoke 12 PASS / preload_smoke 10 PASS / seg_e2e 10 通过 0 失败） |
+| `dist/UZLite-1.8.7.exe` | 3,618,304 字节，md5 `a99e2d4f30261e3b27d0973e2c1502cf`，与 `target/release/uzlite.exe` 一致 |
+
+### 取舍
+
+- 解析线路最坏等待仍是 20 秒（而不是无限）：坏清单若持续"假装有进展"也不会无限卡住；无进展的坏清单仍在 5 秒回退，比 1.8.5 的 15 秒快。
+- 20 秒上限没有覆盖「起播超过 20 秒但确实能播」的极端慢源；超过即回退原线路，与原线路 35 秒的容差保持不变。
