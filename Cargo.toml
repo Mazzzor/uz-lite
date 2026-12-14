@@ -1,0 +1,106 @@
+[package]
+name = "uzlite"
+version = "1.8.4"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[[bin]]
+name = "uzlite"
+path = "src/main.rs"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "xg_probe"
+path = "src/bin/xg_probe.rs"
+
+[[bin]]
+name = "parsebench"
+path = "src/bin/parsebench.rs"
+
+[[bin]]
+name = "concbench"
+path = "src/bin/concbench.rs"
+
+[[bin]]
+name = "e2ebench"
+path = "src/bin/e2ebench.rs"
+
+[[bin]]
+name = "cachebench"
+path = "src/bin/cachebench.rs"
+
+[[bin]]
+name = "diag_src"
+path = "src/bin/diag_src.rs"
+
+
+[[bin]]
+name = "scan_src"
+path = "src/bin/scan_src.rs"
+
+
+[dependencies]
+# memchr: SIMD 加速的字节搜索
+memchr = "2"
+# base64: 封面图转 data URI
+base64 = "0.22"
+# simd-json: AVX2/SSE4.2 加速的 JSON 解析器，比 serde_json 快数倍
+simd-json = "0.19"
+# 借用式零拷贝反序列化（&'a str 直接指向输入缓冲区，无 String 分配）
+serde = { version = "1", features = ["derive", "rc"] }
+# custom-protocol 是 release 构建嵌入前端资源的必要条件：
+# 不启用时 tauri/build.rs 会设 dev=true，应用去连 http://localhost:4000 导致白屏
+tauri = { version = "2", default-features = false, features = ["wry", "custom-protocol", "compression"] }
+serde_json = "1"
+# TLS 后端选 native-tls（Windows SChannel）而非 rustls：
+# 实测 vod1.maowushi.com 等视频 CDN 在 TLS 握手时不返回 ALPN 协议，
+# rustls 会因此握手失败（curl/schannel 能正常连上，实测 200/2.4s）。
+# native-tls 复用系统 SChannel，与系统代理、企业证书链也更兼容。
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "gzip", "brotli", "json"] }
+# fs/io-util 是 segfast 必需的：单集落地要做并发磁盘写与偏移读。
+# 不能依赖 reqwest 的传递特性——上游改依赖时会静默失效。
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
+futures = "0.3"
+url = "2"
+once_cell = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+# 极致体积/速度 profile：等效 LTO + 剥离符号 + 单代码生成单元
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+
+[[bin]]
+name = "scan_src3"
+path = "src/bin/scan_src3.rs"
+
+[[bin]]
+name = "verify_src"
+path = "src/bin/verify_src.rs"
+
+[[bin]]
+name = "check_search"
+path = "src/bin/check_search.rs"
+
+[[bin]]
+name = "diag_e2e"
+path = "src/bin/diag_e2e.rs"
+
+[[bin]]
+name = "xmlcheck"
+path = "src/bin/xmlcheck.rs"
+
+[[bin]]
+name = "xge2e"
+path = "src/bin/xge2e.rs"

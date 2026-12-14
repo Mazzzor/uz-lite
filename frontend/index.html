@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UZ Lite</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand" data-nav="home">UZ<span>Lite</span></div>
+    <nav>
+      <button data-nav="home" class="active">首页</button>
+      <button data-nav="cat">分类</button>
+      <button data-nav="search">搜索</button>
+      <button data-nav="history">历史</button>
+      <button data-nav="fav">收藏</button>
+      <button data-nav="settings">设置</button>
+    </nav>
+    <div class="top-actions">
+      <span id="src-count" class="badge">-- 源</span>
+    </div>
+  </header>
+
+  <main id="view"></main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+</div>
+
+<!-- 播放器遮罩 -->
+<div id="player" class="player hidden">
+  <div class="player-bar">
+    <button id="p-back">← 返回</button>
+    <span id="p-title"></span>
+    <select id="p-line" aria-label="播放线路"></select>
+    <button id="p-fav">☆ 收藏</button>
+  </div>
+  <div class="stage" id="stage">
+    <video id="video" playsinline></video>
+    <div id="stage-msg" class="stage-msg">
+      <div class="big">▶</div>
+      <div id="stage-text">正在加载…</div>
+    </div>
+
+    <div id="up-next" class="up-next" hidden role="group" aria-label="下一集">
+      <div class="up-info">
+        <span id="up-time"></span>
+        <strong id="up-label" aria-live="polite"></strong>
+      </div>
+      <button id="up-cancel" title="仅取消本次连播 (Esc)">取消</button>
+      <button id="up-now">立即播放</button>
+      <div class="up-track"><i id="up-fill"></i></div>
+    </div>
+
+    <!-- 中央播放/暂停反馈（点一下画面时闪一下，不长期停留） -->
+    <div class="pl-flash" id="pl-flash"></div>
+
+    <!-- 自绘控制条 -->
+    <div class="pl-ctrl" id="pl-ctrl">
+      <div class="seg-stats" id="seg-stats" hidden></div>
+      <div class="pl-progress" id="pl-progress">
+        <div id="seg-ranges" aria-hidden="true"></div>
+        <div class="pl-buf" id="pl-buf"></div>
+        <div class="pl-played" id="pl-played"></div>
+        <div class="pl-dot" id="pl-dot"></div>
+        <div class="pl-tip" id="pl-tip">
+          <canvas id="pl-tip-cv" width="160" height="90"></canvas>
+          <span id="pl-tip-t">0:00</span>
+        </div>
+      </div>
+      <div class="pl-row">
+        <button id="pl-prev" class="ep-step" aria-label="上一集" title="上一集 ([)" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h2v14H3zM17 3 6 10l11 7z"/></svg></button>
+        <button id="pl-play" title="播放/暂停 (空格)">▶</button>
+        <button id="pl-next" class="ep-step" aria-label="下一集" title="下一集 (])" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15 3h2v14h-2zM3 3l11 7-11 7z"/></svg></button>
+        <span class="pl-time"><span id="pl-cur">0:00</span> / <span id="pl-dur">0:00</span></span>
+        <div class="pl-vol-wrap">
+          <button id="pl-mute" title="静音 (M)">🔊</button>
+          <div class="pl-vol" id="pl-vol"><div class="pl-vol-fill" id="pl-vol-fill"></div><div class="pl-vol-dot" id="pl-vol-dot"></div></div>
+        </div>
+        <div class="pl-spacer"></div>
+        <button id="pl-auto" aria-label="自动播放下一集" aria-pressed="true" hidden>连续播放</button>
+        <div class="pl-menu-wrap">
+          <button id="pl-speed-btn" title="倍速">1.0x</button>
+          <div class="pl-pop" id="pl-speed-pop"></div>
+        </div>
+        <div class="pl-menu-wrap" id="pl-q-wrap" style="display:none">
+          <button id="pl-q-btn" title="清晰度">清晰度</button>
+          <div class="pl-pop" id="pl-q-pop"></div>
+        </div>
+        <button id="pl-pip" title="画中画">⧉</button>
+        <button id="pl-webfs" title="网页全屏 (W)">⛶</button>
+        <button id="pl-fs" title="全屏 (F)">⤢</button>
+      </div>
+    </div>
+
+    <!-- 右键菜单 -->
+    <div class="pl-ctx" id="pl-ctx"></div>
+  </div>
+  <div class="episodes-wrap">
+    <div class="episodes-head">
+      <span class="ep-label">剧集</span>
+      <span id="ep-count" class="ep-count"></span>
+      <button id="ep-toggle" class="ep-toggle">收起</button>
+    </div>
+    <div id="episodes" class="episodes"></div>
+  </div>
+</div>
+
+<script src="hls.min.js"></script>
+<script src="catalog.js"></script>
+<script src="library.js"></script>
+<script src="segfast.js"></script>
+<script src="episodes.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

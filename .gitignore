@@ -1,0 +1,21 @@
+# Rust 构建缓存（最大头，动辄数 GB）
+/target
+
+# 成品输出目录：只放行最新发布 exe，其余历史版本不进版本库
+/dist/*
+!/dist/UZLite-1.8.4.exe
+
+# 诊断截图（每次跑 UI 测试都会生成一批）
+/shots/
+/*.png
+/*.bmp
+
+# 临时数据与日志（test_data/ 与 tests_data/ 要进版本库：
+# 前者是 bench 的默认数据源，后者被 include_bytes! 编译进二进制）
+/tmpdata/
+verify.log
+*.log
+
+# Python 缓存
+__pycache__/
+*.pyc

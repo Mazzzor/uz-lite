@@ -1,0 +1,694 @@
+"""Offline interaction tests: real application UI; synthetic Tauri responses and media clock."""
+import unittest
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1] / "frontend"
+BRIDGE = """
+window.calls=[]; window.item={source:"demo",id:"42",name:"测试影片",pic:"",remarks:"",type_name:"剧情",year:"2026"};
+window.state={sources:[{name:'demo',label:'测试源',enabled:true,api:'https://demo.invalid'}],history:[{...item,key:'demo|42|第5集',progress:.55}],favorites:[{...item,key:'demo|42',progress:0}],settings:{font_scale:1,volume:1,history:true,block_classes:[],tv_mode:false,ad_filter:false},parses:[]};
+window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
+calls.push([cmd,args]);
+// 允许单个测试在路由表里插桩：app.js 第 2 行就把 invoke 抓成 const 了，
+// 事后替换 __TAURI_INTERNALS__.invoke 对已加载的页面无效，
+// 所以桩必须挂在桥接内部这一层。
+if(window.route&&window.route[cmd])return window.route[cmd](args);
+switch(cmd){
+case "resolve_play_url":return window.resolveSample(args.url);
+case "get_state":return structuredClone(state);
+case "home":
+ if(args?.sourceName==="slow")await new Promise(r=>window.releaseSlow=r);
+ return state.sources.length?[{...item,source:args?.sourceName||'demo'}]:[];
+case "source_health":return [{name:"demo",last_ms:-1,last_error:"超时",fail:1}];
+case "search":if(args.wd=='AAA')await new Promise(r=>setTimeout(r,650));return [{...item,name:args.wd}];
+case "detail":if(!args.id)return null;return {vod_pic:'',vod_name:item.name,vod_play_from:"A$$$B",vod_content:"简介"};
+case "classes":return [{type_id:'1',type_name:'电影'}];
+case "browse":return {items:args.page==1?[item]:[],pagecount:0};
+case "imgcache_stats":return [0,0];
+case "play_lines":if(window.slow)await new Promise(r=>setTimeout(r,500));return ['A','B'].map(name=>({name,episodes:[1,2,3,4,5].map(i=>({title:'第'+i+'集',url:'https://mock.invalid/ep'+i+(window.extension||'.mp4')}))}));
+case "clear_history":state.history=[];return;
+case "del_history":state.history=state.history.filter(x=>x.key!==args.key);return;
+case "del_favorite":state.favorites=state.favorites.filter(x=>x.key!==args.key);return;
+case "add_favorite":state.favorites.push(args.r);return;
+case "add_history":state.history=[args.r,...state.history.filter(r=>r.source!==args.r.source||r.id!==args.r.id)];return;
+case "set_settings":state.settings=args.s;return;
+case "set_auto_next":state.settings.auto_next=args.enabled;return;
+case "import_tvbox":state.sources.push({name:'second',api:'https://demo.invalid',enabled:true});return {added:1,skipped:0};
+case "set_sources":if(window.rejectSave)throw Error('磁盘不可写');state.sources=structuredClone(args.sources);return;
+case "storage_error":case "set_volume":case "imgcache_clear":case "reorder_sources":case "set_parses":
+case "update_progress":return;
+default:throw Error('unexpected command: '+cmd);
+}}};
+// Control media timing without downloading or decoding real video.
+const m=HTMLMediaElement.prototype;
+Object.defineProperties(m,{
+ duration:{get(){return 1000}},
+ currentTime:{get(){return this._t||0},set(v){this._t=v}},
+ src:{set(url){this.setAttribute('data-play',url)},get(){return this.dataset.play||''}}
+});
+m.load=function(){this._t=0;delete this.dataset.play};
+m.play=async function(){this.dispatchEvent(new Event('loadedmetadata'))};
+m.pause=function(){};
+"""
+
+
+def local_only(route):
+    name = route.request.url.rsplit("/", 1)[-1]
+    if route.request.url.startswith("https://mock.invalid/") and (ROOT / name).is_file() and name not in (".",".."):
+        route.fulfill(path=ROOT / name)
+    else:
+        route.abort()
+
+
+class Flows(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(channel="msedge", chromium_sandbox=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+
+    def setUp(self):
+        self.p = self.browser.new_page(viewport={"width":900,"height":600})
+        self.addCleanup(self.p.close)
+        self.p.set_default_timeout(1800)
+        self.errors = []
+        self.p.on("pageerror", lambda err: self.errors.append(str(err)))
+        self.p.on("dialog", lambda d: d.accept())
+        self.p.route("**/*", local_only)
+        self.p.add_init_script(BRIDGE)
+        self.p.goto("https://mock.invalid/index.html")
+        self.p.wait_for_selector(".card:not(.skeleton)")
+        self.js = self.p.evaluate
+        self.click = self.p.click
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def nav(self, tab):
+        self.click(f'nav [data-nav="{tab}"]')
+
+    def play(self):
+        self.click(".card")
+        self.click("#play-btn")
+
+    def test_drag_controls_but_keep_copy_and_sort(self):
+        p = self.p
+        def drag_text(selector, selectable=False):
+            target = p.locator(selector).first
+            target.scroll_into_view_if_needed()
+            box = target.bounding_box()
+            x, y = box['x'], box['y'] + box['height']/2
+            self.js("getSelection().removeAllRanges()")
+            p.mouse.move(x+2, y)
+            p.mouse.down()
+            try:
+                p.mouse.move(x+box['width']+8, y, steps=6)
+                self.assertEqual(bool(self.js("getSelection().toString()")), selectable, selector)
+            finally:
+                p.mouse.up()
+        drag_text('nav button')
+        drag_text('.card .name')
+        self.nav('home')
+        self.click('.card')
+        drag_text('.synopsis', True)
+        self.nav('search')
+        p.fill('#kw','可以复制')
+        p.press('#kw','Control+a')
+        self.assertEqual(self.js('getSelection().toString()'),'可以复制')
+        self.js("state.sources.push({...state.sources[0],name:'second',label:'第二源'})")
+        self.nav('settings')
+        p.drag_and_drop('#srcs [data-idx="0"] .drag','#srcs [data-idx="1"]')
+        p.wait_for_function("state.sources[0].name==='second'")
+        self.assertFalse(self.js("getSelection().toString()"))
+        self.click('[data-edit="0"]')
+        p.press('dialog [name=api]','Control+a')
+        self.assertEqual(self.js("getSelection().toString()"),'https://demo.invalid')
+
+    def test_drag_player_sliders(self):
+        self.play()
+        p = self.p
+        self.js('plShowCtrl(true)')
+        p.locator('#pl-progress').wait_for(state='visible')
+        p.locator('#pl-progress').hover()
+        for selector, value in [('#pl-progress','PL.video.currentTime/1000'),('#pl-vol','PL.video.volume')]:
+            box = p.locator(selector).bounding_box()
+            x,y,w = box['x'],box['y']+box['height']/2,box['width']
+            p.mouse.move(x+.2*w,y)
+            p.mouse.down()
+            p.mouse.move(x+.75*w,y+33,steps=6)
+            p.mouse.up()
+            self.assertAlmostEqual(self.js(value),.75,delta=.03)
+            self.assertFalse(self.js('getSelection().toString()'))
+            p.mouse.click(x+.1*w,y,button='right')
+            self.assertAlmostEqual(self.js(value),.75,delta=.03)
+            self.assertFalse(p.locator(selector+'.drag').count())
+
+    def test_drag_touch_and_cancel(self):
+        self.play()
+        p = self.p
+        self.js('plShowCtrl(true)')
+        p.locator('#pl-progress').hover()
+        box = p.locator('#pl-progress').bounding_box()
+        session = p.context.new_cdp_session(p)
+        def touch(kind, fraction=None):
+            points = [] if fraction is None else [dict(x=box['x']+fraction*box['width'],y=box['y']+2)]
+            session.send('Input.dispatchTouchEvent',dict(type=kind,touchPoints=points))
+        touch('touchStart',.15)
+        touch('touchMove',.65)
+        touch('touchCancel')
+        self.assertAlmostEqual(self.js('PL.video.currentTime'),650,delta=10)
+        self.assertFalse(p.locator('#pl-progress.drag').count())
+        self.assertFalse(self.js('getSelection().toString()'))
+        touch('touchStart',.25)
+        touch('touchEnd')
+        self.assertAlmostEqual(self.js('PL.video.currentTime'),250,delta=10)
+
+    def finish(self):
+        self.js("""() => {
+            const v=PL.video; v.dispatchEvent(new Event('playing')); v.currentTime=v.duration;
+            v.dispatchEvent(new Event('ended'));
+        }""")
+
+    def test_auto_next_stays_on_line_and_records_only_played_episodes(self):
+        self.p.clock.install()
+        self.play()
+        self.p.select_option('#p-line','1')
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.assertTrue(self.p.is_visible('#up-next'))
+        self.assertIn('第2集', self.p.inner_text('#up-next'))
+        self.js("library.ready()")
+        self.assertEqual(self.js("state.history[0].progress"),1)
+        self.p.clock.fast_forward(5100)
+        self.assertIn("第2集",self.p.inner_text('#p-title'))
+        self.assertEqual(self.p.input_value('#p-line'),'1')
+        self.assertEqual(self.js('PL.video.currentTime'),0)
+        self.assertTrue(self.js("state.history[0].key.endsWith('第1集')"))
+        self.js("PL.video.dispatchEvent(new Event('playing')); library.ready()")
+        self.assertTrue(self.js("state.history[0].key.endsWith('第2集') && state.history[0].line==='B'"))
+        self.assertEqual(self.js("state.history.length"),1)
+        self.assertEqual(self.js("STATE.history.length"),1)
+        self.assertEqual(self.js("STATE.history[0].progress"),0)
+
+    def set_delay(self, seconds):
+        self.nav('settings')
+        self.p.fill('#auto-delay',str(seconds))
+        self.p.press('#auto-delay','Tab')
+        self.p.wait_for_function('s=>STATE.settings.auto_next_delay===s',arg=seconds)
+        self.nav('home')
+
+    def test_delay_custom_countdown_and_zero(self):
+        self.p.clock.install()
+        self.set_delay(12)
+        self.play()
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.assertIn('12 秒',self.p.inner_text('#up-time'))
+        self.p.clock.fast_forward(6000)
+        self.assertTrue(self.p.is_visible('#up-next'))
+        self.p.clock.fast_forward(6100)
+        self.assertIn('第2集',self.p.inner_text('#p-title'))
+        self.click('#p-back')
+        self.set_delay(0)
+        self.play()
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.assertFalse(self.p.is_visible('#up-next'))
+        self.assertIn('第2集',self.p.inner_text('#p-title'))
+
+    def test_delay_invalid_values_do_not_save(self):
+        self.nav('settings')
+        self.assertEqual(self.p.input_value('#auto-delay'),'5')
+        for bad in ('-1','1.5','601',''):
+            self.p.fill('#auto-delay',bad)
+            self.p.press('#auto-delay','Tab')
+            self.assertEqual(self.p.input_value('#auto-delay'),'5')
+        self.assertFalse(self.js("calls.some(([c])=>c==='set_settings')"))
+
+    def test_history_one_movie_one_row_latest_not_highest_episode(self):
+        self.play()
+        self.click('#episodes button:nth-child(2)')
+        self.js("""() => {
+          const v=PL.video; v.dispatchEvent(new Event('playing')); v.currentTime=362;
+          v.dispatchEvent(new Event('pause')); return library.ready()
+        }""")
+        self.click('#p-back')
+        self.nav('history')
+        self.assertEqual(self.p.locator('#recs .list-row').count(),1)
+        self.assertIn('第2集', self.p.inner_text('#recs'))
+        self.assertNotIn('第5集', self.p.inner_text('#recs'))
+        self.click('#recs .info')
+        self.assertIn('第2集',self.p.inner_text('#p-title'))
+        self.assertAlmostEqual(self.js('PL.video.currentTime'),362)
+        self.click('#p-back')
+        self.click('#recs .del')
+        self.assertEqual(self.p.locator('#recs .list-row').count(),0)
+        self.assertEqual(self.js('STATE.favorites.length'),1)
+
+    def test_cancel_now_and_last_episode(self):
+        self.p.clock.install()
+        self.play()
+        self.finish()
+        self.assertFalse(self.p.is_visible('#up-next'))
+        self.assertTrue(self.js("document.querySelector('#pl-next').disabled"))
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.click('#up-cancel')
+        self.p.clock.fast_forward(6000)
+        self.assertIn('第1集',self.p.inner_text('#p-title'))
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.click('#up-now')
+        self.p.clock.fast_forward(6000)
+        self.assertIn('第2集',self.p.inner_text('#p-title'))
+        self.assertEqual(self.js("document.querySelector('#episodes .active').dataset.i"),'1')
+
+    def test_pending_next_cannot_overwrite_new_episode_or_reopen(self):
+        self.p.clock.install()
+        self.play()
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.click('#episodes button:nth-child(3)')
+        self.p.clock.fast_forward(6000)
+        self.assertIn('第3集',self.p.inner_text('#p-title'))
+        self.finish()
+        self.p.select_option('#p-line','1')
+        self.p.clock.fast_forward(6000)
+        self.assertIn('第3集',self.p.inner_text('#p-title'))
+        self.finish()
+        self.click('#p-back')
+        self.p.clock.fast_forward(6000)
+        self.assertFalse(self.p.is_visible('#player'))
+        self.assertFalse(self.js("!!PL.video.src"))
+
+    def test_auto_next_preference_and_replay(self):
+        self.play()
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.p.keyboard.press('Escape')
+        self.assertFalse(self.p.is_visible('#up-next'))
+        self.assertTrue(self.p.is_visible('#player'))
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.js("PL.video.dispatchEvent(new Event('play'))")
+        self.assertFalse(self.p.is_visible('#up-next'))
+        self.js("document.querySelector('#pl-auto').click()")
+        self.assertFalse(self.js("state.settings.auto_next"))
+        self.click('#episodes button:first-child')
+        self.finish()
+        self.assertFalse(self.p.is_visible('#up-next'))
+        self.click('#p-back')
+        self.nav('settings')
+        self.assertFalse(self.p.is_checked('#auto-next'))
+        self.p.check('#auto-next')
+        self.assertTrue(self.js("state.settings.auto_next"))
+
+    def test_auto_next_ignores_loop_and_single_episode(self):
+        self.play()
+        self.click('#episodes button:first-child')
+        self.js("PL.video.loop=true")
+        self.finish()
+        self.assertFalse(self.p.is_visible('#up-next'))
+        self.click('#p-back')
+        self.js("""() => {
+            PL.video.loop=false;
+            window.route={play_lines:()=>[{name:'特辑',episodes:[{title:'全集',url:'https://mock.invalid/one.mp4'}]}]};
+            STATE.history=[];
+        }""")
+        self.click('#play-btn')
+        self.finish()
+        self.assertFalse(self.p.is_visible('#up-next'))
+        self.assertTrue(self.js("document.querySelector('#pl-next').hidden"))
+
+    def test_reversed_episode_order_and_shortcuts(self):
+        self.js("""() => {
+            window.route={play_lines:()=>[{name:'逆序',episodes:[3,2,1].map(i=>({title:'第'+i+'集',url:'https://mock.invalid/'+i+'.mp4'}))}]};
+            STATE.history=[];
+        }""")
+        self.play()
+        self.click('#episodes button:last-child')
+        self.p.keyboard.press(']')
+        self.assertIn('第2集',self.p.inner_text('#p-title'))
+        self.p.keyboard.press('[')
+        self.assertIn('第1集',self.p.inner_text('#p-title'))
+        self.finish()
+        self.assertIn('第2集',self.p.inner_text('#up-next'))
+
+    def use_parser(self):
+        self.js("""() => {
+          STATE.parses=[{enabled:true}];
+          window.extension='.M3U8?sig=a&b=1';
+          window.resolveSample=()=>({url:'https://parser.invalid/play.php?sig=x',manifest:'#EXTM3U'});
+          window.loads=[];
+          window.Hls=class {
+            static isSupported(){return true}
+            static DefaultConfig={loader:class {}};
+            static Events={MANIFEST_PARSED:'parsed',LEVEL_LOADED:'level',ERROR:'error'};
+            static ErrorTypes={NETWORK_ERROR:'network',MEDIA_ERROR:'media'};
+            constructor(options){this.options=options;this.handlers={};loads.push(this)}
+            on(event,handler){this.handlers[event]=handler}
+            attachMedia(v){this.v=v}
+            loadSource(url){this.url=url}
+            parsed(){this.handlers.parsed()}
+            fail(){this.handlers.error(null,{fatal:true,type:'network',details:'manifestLoadError'})}
+            startLoad(){this.retries=(this.retries||0)+1}
+            destroy(){this.destroyed=true}
+          }
+        }""")
+
+    def test_seg_identity_and_encrypted_sequence(self):
+        self.use_parser()
+        self.play()
+        self.js("""() => {
+          window.route={seg_begin:()=> 'test', seg_progress:()=>[0,2,0,3,false,0]};
+          window.track=new SegTrack(PL.video,0);
+          window.fragments=[41,42].map((sn,i)=>({sn,level:1,type:'main',duration:4,start:i*4,
+            url:'https://media.invalid/'+sn+'.ts?k=1',decryptdata:{method:'AES-128'}}));
+          track.attach({live:false,fragments},1);
+          window.match=f=>track.lookup({frag:f,url:f.url,type:'media-fragment'});
+        }""")
+        self.assertEqual(self.js("match(fragments[0])"),0)
+        self.assertEqual(self.js("match(fragments[1])"),1)
+        for change in ["level:2","url:'https://media.invalid/other.ts'","type:'audio'","sn:0"]:
+            self.assertEqual(self.js("match({...fragments[0],"+change+"})"),-1)
+        self.js("track.stop()")
+
+    def test_seg_contiguous_buffer_and_seek(self):
+        self.assertEqual(self.js("segAhead([[0,12],[20,30]],8)"),4)
+        self.assertEqual(self.js("segAhead([[0,12],[20,30]],16)"),0)
+        self.assertEqual(self.js("segAhead([[0,12],[20,30]],21)"),9)
+
+    def test_seg_stale_session_is_disposed(self):
+        self.use_parser()
+        self.play()
+        self.js("""() => {
+          window.route={seg_begin:()=>new Promise(r=>window.finishSeg=r),seg_end:()=>true};
+          const t=new SegTrack(PL.video,0);
+          t.attach({live:false,fragments:[{sn:1,type:'main',url:'https://media.invalid/1',duration:3,start:0}]},0);
+          t.stop();
+          finishSeg('late');
+        }""")
+        self.p.wait_for_function("calls.some(([cmd,a])=>cmd==='seg_end' && a.id==='late')")
+        self.assertFalse(self.js("!!segSession"))
+
+    def test_parser_dynamic_manifest_and_thumbnails(self):
+        self.use_parser()
+        self.play()
+        self.assertTrue(self.js("loads[0]?.url===resolveSample().url && THUMB.url===loads[0].url"))
+        self.js("loads[0].parsed(); THUMB.pending=20; void thumbGrab()")
+        self.assertTrue(self.js("loads[1].url===loads[0].url && !!loads[1].options.pLoader"))
+        self.assertEqual(self.js("PL.video.currentTime"),550)
+
+    def test_parser_fatal_falls_back_once_with_progress(self):
+        self.use_parser()
+        self.play()
+        self.js("loads[0].parsed(); PL.video.dispatchEvent(new Event('playing')); PL.video.currentTime=637; loads[0].fail(); loads[0].fail()")
+        self.assertTrue(self.js("loads.length===2 && loads[1].url.includes('ep5.M3U8') && loads[0].destroyed"))
+        self.js("loads[1].parsed()")
+        self.assertEqual(self.js("PL.video.currentTime"),637)
+        self.js("loads[1].fail();loads[1].fail()")
+        self.assertIn("播放失败",self.p.inner_text("#stage-text"))
+        self.assertEqual(self.js("calls.filter(x=>x[0]==='resolve_play_url').length"),1)
+
+    def test_parser_late_result_cannot_replace_next_episode_or_reopen(self):
+        self.use_parser()
+        self.js("void (window.resolveSample=url=>new Promise(r=>(window.pending??=[]).push(r)))")
+        self.play()
+        self.click("#episodes button:first-child")
+        self.js("pending[0](null); pending[1](null)")
+        self.assertTrue(self.js("loads.length===1 && loads[0].url.includes('ep1.M3U8')"))
+        self.click("#episodes button:last-child")
+        self.click("#p-back")
+        self.js("pending[2](null)")
+        self.assertTrue(self.js("loads.length===1 && !PL.srcURL"))
+
+    def test_parser_error_uses_original(self):
+        self.use_parser()
+        self.js("void (window.resolveSample=()=>Promise.reject(Error('offline')))")
+        self.play()
+        self.assertTrue(self.js("loads[0].url.includes('ep5.M3U8')"))
+
+    def test_parser_does_not_forward_mp4(self):
+        self.use_parser()
+        self.js("window.extension='.mp4?title=demo.m3u8'")
+        self.play()
+        self.assertFalse(self.js("calls.some(x=>x[0]==='resolve_play_url')"))
+        self.assertTrue(self.js("PL.video.src.includes('.mp4') && !loads.length"))
+
+    def test_parser_video_error_and_startup_timeout(self):
+        self.use_parser()
+        self.js("void (window.resolveSample=()=>({url:'https://parser.invalid/clip.mp4',manifest:null}))")
+        self.play()
+        self.js("PL.video.dispatchEvent(new Event('error'))")
+        self.assertTrue(self.js("loads[0].url.includes('ep5.M3U8')"))
+        self.p.clock.install()
+        self.click("#episodes button:first-child")
+        self.p.clock.fast_forward(16000)
+        self.assertTrue(self.js("loads.length===2 && loads[1].url.includes('ep1.M3U8')"))
+
+    def test_open_and_remove_favorite(self):
+        self.nav("fav")
+        self.click(".card")
+        self.assertTrue(self.p.locator("#play-btn").count())
+        self.click("#fav-btn")
+        self.nav("fav")
+        self.assertEqual(self.p.locator(".card").count(), 0)
+
+    def test_history_delete_does_not_touch_favorite(self):
+        self.nav("history")
+        self.click(".del")
+        self.assertEqual(self.p.locator(".list-row").count(), 0)
+        self.nav("fav")
+        self.assertEqual(self.p.locator(".card").count(), 1)
+
+    def test_no_history_if_disabled(self):
+        self.nav("settings")
+        self.p.uncheck("#hist")
+        self.click("#save")
+        self.nav("home")
+        self.play()
+        self.js("document.querySelector('#video').dispatchEvent(new Event('playing'))")
+        self.click("#p-back")
+        self.assertFalse(self.js("calls.some(([c])=>['add_history','update_progress'].includes(c))"))
+
+    def test_no_write_before_first_frame(self):
+        self.play()
+        self.assertFalse(self.js("calls.some(([c])=>c==='add_history')"))
+
+    def test_history_resumes_exact_episode(self):
+        self.nav("history")
+        self.click(".list-row .info")
+        if self.p.is_hidden("#player"):
+            self.click("#play-btn")
+        self.assertIn("第5集", self.p.inner_text("#p-title"))
+        self.assertAlmostEqual(self.js("document.querySelector('#video').currentTime"), 550)
+
+    def test_switch_line_keeps_episode_and_position(self):
+        self.play()
+        self.click("#episodes button:last-child")
+        self.js("let v=document.querySelector('#video');v.dispatchEvent(new Event('playing'));v.currentTime=612")
+        self.p.select_option("#p-line","1")
+        self.assertIn("第5集", self.p.inner_text("#p-title"))
+        self.assertAlmostEqual(self.js("document.querySelector('#video').currentTime"), 612)
+
+    def test_clear_removes_resume(self):
+        self.nav("history")
+        self.click("#clr")
+        self.nav("home")
+        self.play()
+        self.click("#episodes button:last-child")
+        self.assertEqual(self.js("document.querySelector('#video').currentTime"), 0)
+
+    def test_missing_cover_keeps_primary_action_visible(self):
+        self.click(".card")
+        box = self.p.locator("#play-btn").bounding_box()
+        self.assertLess(box["y"]+box["height"], 600)
+
+    def test_last_query_wins(self):
+        self.nav("search")
+        for kw in ("AAA","BBB"):
+            self.p.fill("#kw",kw)
+            self.p.press("#kw","Enter")
+        self.p.wait_for_timeout(750)
+        self.assertEqual(self.p.inner_text("#result .name"),"BBB")
+
+    def test_return_restores_search(self):
+        self.nav("search")
+        self.p.fill("#kw","BBB")
+        self.p.press("#kw","Enter")
+        self.click(".card")
+        self.click(".page-title button")
+        self.assertTrue(self.p.locator("#kw").count())
+        self.assertEqual(self.p.input_value("#kw"),"BBB")
+        self.assertEqual(self.p.inner_text("#result .name"),"BBB")
+
+    def test_empty_page_can_go_back(self):
+        self.nav("cat")
+        self.click("#pg-next")
+        self.assertTrue(self.p.locator("#pg-prev").count())
+        self.click("#pg-prev")
+        self.assertEqual(self.p.inner_text("#cat-body .name"),"测试影片")
+
+    def test_close_before_lines_arrive(self):
+        self.js("window.slow=true")
+        self.play()
+        self.click("#p-back")
+        self.p.wait_for_timeout(600)
+        self.assertFalse(self.js("document.querySelector('#video').src"))
+
+    def test_escape_exits_web_fullscreen_first(self):
+        self.play()
+        self.p.keyboard.press("w")
+        self.p.keyboard.press("Escape")
+        self.assertTrue(self.p.is_visible("#player"))
+        self.assertFalse(self.p.locator("#stage.webfs").count())
+
+    def test_import_refreshes_categories(self):
+        self.nav("settings")
+        with self.p.expect_file_chooser() as fc:
+            self.click("#imp-tvbox")
+        fc.value.set_files({"name":"test.json","mimeType":"application/json","buffer":b"{}"})
+        self.p.wait_for_function("document.querySelectorAll('#srcs .src-item').length===2")
+        self.nav("cat")
+        self.assertEqual(self.p.locator("#cat-src option").count(),2)
+
+    def test_category_click_sends_that_category_id(self):
+        """点不同分类必须发不同的 typeId，且列表要跟着变。
+
+        回归自真实 bug：源站认的参数名是 `t` 而不是 `type_id`，后端一律
+        按 `type_id` 传，结果所有分类都返回同一份全量列表——点哪个都一样。
+        后端已改为自动探测参数名；这里守住前端这一半：**点哪个分类，
+        发给后端的 typeId 就必须是哪个**，不能卡在第一个。
+        """
+        # 注意：必须通过 window.route 插桩，不能替换 __TAURI_INTERNALS__.invoke。
+        # app.js 第 2 行是 `const invoke = window.__TAURI_INTERNALS__.invoke;`，
+        # 加载时就抓走了引用，事后替换外层属性对已加载页面完全无效——
+        # 这个坑会让测试看起来「跑了但没生效」，直接假绿。
+        self.js("""() => {
+          window.browseArgs = [];
+          window.route = {
+            classes: () => [
+              {type_id: '6', type_name: '动作片', type_pid: '1'},
+              {type_id: '7', type_name: '喜剧片', type_pid: '1'},
+              {type_id: '8', type_name: '爱情片', type_pid: '1'},
+              // 父分类：后端已过滤，但前端也要能兜住（不能显示、不能选中）
+              {type_id: '1', type_name: '电影', type_pid: '0'},
+            ],
+            browse: (args) => {
+              browseArgs.push(args.typeId);
+              return {items: [{...window.item, name: '片-' + args.typeId}], pagecount: 1};
+            },
+          };
+        }""")
+        self.nav("cat")
+        self.p.wait_for_selector("#cat-list button")
+        # 父分类不显示
+        labels = self.p.locator("#cat-list button").all_inner_texts()
+        self.assertEqual(labels, ["动作片", "喜剧片", "爱情片"])
+        # 首屏发的是第一个子分类
+        self.p.wait_for_function("window.browseArgs.length >= 1")
+        self.assertEqual(self.js("window.browseArgs[0]"), "6")
+        # 点第二个分类：必须发 7，且列表跟着换
+        self.p.locator("#cat-list button", has_text="喜剧片").click()
+        self.p.wait_for_function("window.browseArgs.length >= 2")
+        self.assertEqual(self.js("window.browseArgs.at(-1)"), "7")
+        self.p.wait_for_selector("#cat-body .card")
+        self.assertIn("片-7", self.p.inner_text("#cat-body"))
+        # 点第三个：8
+        self.p.locator("#cat-list button", has_text="爱情片").click()
+        self.p.wait_for_function("window.browseArgs.at(-1) === '8'")
+        self.assertIn("片-8", self.p.inner_text("#cat-body"))
+        # 再点回第一个：不能因为「当前已是它」而漏发（catId 比较必须生效）
+        self.p.locator("#cat-list button", has_text="动作片").click()
+        self.p.wait_for_function("window.browseArgs.at(-1) === '6'")
+
+    def test_not_claiming_source_is_online(self):
+        self.assertNotIn("在线", self.p.inner_text("#src-count"))
+
+    def test_keyboard_opens_card(self):
+        self.p.locator(".card").first.focus()
+        self.p.keyboard.press("Enter")
+        self.assertTrue(self.p.locator("#play-btn").count())
+
+    def test_home_continue_in_one_click(self):
+        self.assertIn("继续观看",self.p.inner_text("#view"))
+        self.click("#continue button")
+        self.assertIn("第5集",self.p.inner_text("#p-title"))
+
+
+    def test_fast_source_visible_before_slow_one(self):
+        self.js("STATE.sources.unshift({name:'slow',enabled:true})")
+        self.nav("home")
+        self.p.wait_for_selector("#grid [data-src=demo]")
+        self.assertEqual(self.p.locator("#grid [data-src=slow]").count(),0)
+        self.assertTrue(self.js("!!window.releaseSlow"))
+        self.js("releaseSlow()")
+        self.p.wait_for_selector("#grid [data-src=slow]")
+        self.assertEqual(self.p.locator("#grid .card").first.get_attribute("data-src"), "demo")
+
+    def test_source_format_selection_roundtrip(self):
+        self.nav("settings")
+        self.click("[data-edit='0']")
+        picker = "dialog select[name=format]"
+        self.assertEqual(self.p.locator(picker).count(), 1)
+        self.assertEqual(self.p.input_value(picker),"auto")
+        for fmt in ("xml", "json", "auto"):
+            self.p.select_option(picker,fmt)
+            self.click("dialog [type=submit]")
+            self.nav("home")
+            self.nav("settings")
+            self.click("[data-edit='0']")
+            self.assertEqual(self.p.input_value(picker),fmt)
+
+    def test_xigua_preset_is_xml_and_does_not_save_until_confirmed(self):
+        self.nav("settings")
+        self.click("#add-src")
+        self.assertIn("西瓜",self.p.inner_text("dialog"))
+        self.click("#preset-xigua")
+        self.assertEqual(self.p.input_value("dialog select[name=format]"),"xml")
+        self.assertTrue(self.p.input_value("dialog [name=api]").endswith("/from/xiguam3u8/at/xml/"))
+        self.p.keyboard.press("Escape")
+        self.assertEqual(self.p.locator("#srcs .src-item").count(),1)
+
+    def test_source_form_cancel_and_failed_save(self):
+        self.nav("settings")
+        self.click("#add-src")
+        self.assertTrue(self.p.is_visible("dialog"))
+        self.p.fill("dialog [name=api]", "https://demo.invalid/test")
+        self.p.keyboard.press("Escape")
+        self.assertEqual(self.p.locator("#srcs .src-item").count(),1)
+        self.click("#add-src")
+        self.p.fill("dialog [name=api]", "https://demo.invalid/test")
+        self.p.fill("dialog [name=label]", "新源")
+        self.js("window.rejectSave=true")
+        self.click("dialog [type=submit]")
+        self.assertIn("磁盘不可写",self.p.inner_text("dialog"))
+        self.assertEqual(self.p.locator("#srcs .src-item").count(),1)
+        self.js("window.rejectSave=false")
+        self.click("dialog [type=submit]")
+        self.assertIn("新源", self.p.inner_text("#srcs"))
+
+    def test_pause_then_resume_after_switch(self):
+        self.play()
+        self.js("let v=document.querySelector('#video');v.dispatchEvent(new Event('playing'));v.currentTime=728;v.dispatchEvent(new Event('pause'))")
+        self.click("#episodes button:first-child")
+        self.click("#p-back")
+        self.nav("history")
+        self.assertIn("73%", self.p.inner_text("#view"))
+        self.click(".list-row .info")
+        self.assertAlmostEqual(self.js("document.querySelector('#video').currentTime"),728)
+
+    def test_intro_title_absent_from_new_line(self):
+        self.js("state.history[0].key='demo|42|特别篇';STATE.history[0].key='demo|42|特别篇'")
+        self.nav("history")
+        self.click(".list-row .info")
+        self.assertFalse(self.js("document.querySelector('#video').src"))
+        self.assertIn("手动选集",self.p.inner_text("#stage-text"))
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

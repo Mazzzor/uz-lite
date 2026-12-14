@@ -1,0 +1,321 @@
+# UZ Lite｜从找片工具到个人观影中心
+
+## 目标与衡量
+
+用户下一次打开软件时，能够接着上一次的那一集、那一条线路、那个时间点继续看。即使一个视频源故障、外部数据缺失，或一次写盘失败，也不能悄悄重置用户的选择。产品最终要支持从发现、收藏、追剧到看完的完整流程，而不要求用户理解采集、解析和缓存。
+
+“100 倍质量”是愿景，不是跑分。每版以可复现结果判断：
+
+- 可靠性：把每个影响收藏、历史、设置的线上缺陷变成自动化用例；未通过不发版。用户主动删除之外，不因错误、关闭或迁移丢失数据。
+- 易用性：首页一击续播；换线匹配剧集而不猜序号；无封面仍可播放；在 900×600 和 1280×800 都能完成主要流程。
+- 响应：跟踪首张可点击卡片、首个视频帧、换线成功率和首次播放失败率；分别测冷启动、热缓存、慢源和断网。不能把微基准当成用户体验指标。
+- 可维护性：UI 只提交意图，资料写入由一个入口串行处理。每个新模块必须定义失败、取消、重试和旧数据兼容行为。发行检查不得碰真实观看数据。
+
+## 1.8.3｜防止操作时误选文字
+
+- 导航、按钮、卡片、历史列表、视频源排序和播放器区域不再误选文字，封面不启动浏览器图片拖放。搜索、接口编辑和影片简介仍可选中复制。
+- 进度和音量滑条共用鼠标、触控和笔的拖动处理。仅在滑条上接管手势，移出滑条仍可调节，松开、取消、窗口失焦或退出播放即结束拖动。列表保留正常滚动。
+
+## 1.8.2｜自定义连播与按影片续看
+
+- 在“设置 → 播放与记录 → 连播等待时间”填写 0～600 的整数秒数，默认 5 秒。设为 0 时，当前集播完直接播放下一集；关闭“自动播放下一集”则不连播。
+- 观看历史按视频源和影片 ID 合并，每部只保留最后实际观看的一集及其进度；回看较早集数也会更新。不同视频源的同名影片各自记录，收藏不变。
+- 首次打开时，旧历史按观看时间从新到旧合并，最多保留 200 部，下次保存资料时写回。换集不会沿用上一集的进度。
+
+## 1.8.1｜连续播放
+
+- 旧版资料默认开启连播。播放器“连续播放”按钮和“设置 → 自动播放下一集”共用一项持久化设置，关闭历史记录不影响连播。
+- 当前集真正播完才开始 5 秒倒计时；可立即播放或用取消、Esc 放弃本次连播。单集、末集、单集循环、播放失败不自动跳集。换集、切线、退出、重播及拖动都会撤销旧倒计时。
+- 控制条和 [ / ] 快捷键可切到上一集、下一集。纯数字集号严格倒序时按集号递增播放，其余按源站顺序。沿用同一线路、倍速及该集已有的续播位置。各集独立建立预加载会话，未开始播放不写历史。
+- tests/desktop_smoke.py 使用临时资料、解析接口和本地 HLS，验证连播后第二集在 B 线路以 1.5 倍速出画、第一集已看完、预加载清理、末集停止及关闭连播后重启仍生效。
+
+## 1.8.0｜SegFast 2.0
+
+当前集按需启动、向整集预加载。以播放器选中轨道为准，不再另行读取清单。交付范围及测试见 SEGFAST.md；旧版的加密流跳过、固定顺序和手动缓存清理说明不再适用。
+
+## 1.7.2｜解析播放与原线路回退
+
+- 对启用解析的 M3U8，桌面端读取并验证解析后的首份播放清单，主播放器和进度预览共用它。保留重定向后的地址，支持相对路径与无扩展名的动态清单。原始 MP4 直链不发送给解析服务。解析返回的临时地址不跨会话缓存。
+- 全部接口共用 10 秒解析时限。解析未成功、解析流 15 秒内未起播或报告不可恢复的错误时，自动使用原线路，不重复解析。切集、换线和退出都会取消旧播放器的回调。原线路也无法播放时提示手动换线。
+- 设置里的测试只确认接口和首份 HLS 清单，不承诺所有视频分段可用。子清单、密钥与分段仍由播放器正常请求，是否支持跨域取决于各自的服务器；未关闭浏览器安全检查。
+- 用默认接口与内置示例做了独立对照：1.7.1 在首份清单上报跨域错误，30 秒后进度仍为 0；1.7.2 经解析地址起播，视频宽度 1920，进度超过 1 秒，未回退。这是一次样例验证，不代表所有源或全片播放。
+
+## 1.7.1｜逐源选择接口格式
+
+在“设置 → 视频源管理”里新增或编辑。自动识别保留原接口约定，按返回内容解析；JSON、XML 会对 macCMS 地址设置对应的 at 参数或路径，并检查实际响应。存量配置缺少 format 字段时为 auto。选择“填入西瓜 XML”只预填表单，不在后台添加或启用新源。已有西瓜源建议直接编辑，避免片库标识变化。
+
+- 单源测速区分连接问题、HTTP 错误、网页响应和格式不匹配。成功显示实际格式、分类和影片数。测速成功不代表媒体地址可播。
+- 导入和导出 TVBox 时 XML 对应 type=0、JSON 对应 type=1；UZ Lite 额外记录 ext.uz_format 来保留自动模式。旧导出中标成 type=1 的 /at/xml/ 地址可恢复 XML。
+- 西瓜 XML 使用 videolist + ids 优先，失败再尝试 detail，返回影片编号须一致。原始样本参与解析测试；桌面测试将外部海报、播放链接替换为本地内容，验证完整操作但不代表公网可用。
+
+## 1.7.0 的边界
+
+- Rust 主程序复用库实现，避免对两份模块重复测试。state.json 沿用旧位置和键，line 可缺省。先保存临时文件，再替换原文件，成功后才更新内存。损坏状态文件拒绝覆盖，需先备份和修复。当前面向单实例；多实例并发写入仍需专门处理。
+- frontend/library.js 管理收藏、历史、续播选择和写入顺序。实际开始播放才记历史；暂停、换集、关闭播放器、正常播放约每 10 秒保存。异常断电或强制结束进程可能丢失最后一段进度。已关闭记录时不写新历史，既有历史可手动清除。
+- frontend/catalog.js 限制同时发起的源请求数，快源先显示，慢源后追加；旧查询不再更新当前界面。已经发出的请求可能仍在后端完成。新源以单表单编辑，标识用于关联收藏与历史。
+- frontend/app.js 仍承担页面与媒体绑定。播放器会话、搜索与详情分别校验异步结果是否过期。下一步拆分播放器状态机和设置表单，保留用户行为测试。
+- 构建结构沿用项目配置：frontend 与 uzlite 是同级目录，不能只保存 uzlite 的 Git 目录。完整源码包包含这两个目录。
+
+## 回归与发版
+
+在 Windows 的 uzlite 目录运行 `pwsh -File ./verify.ps1`。需要 Rust/MSVC、Node、Edge/WebView2、Python 的 playwright、numpy、opencv-python、cryptography，及已缓存的 Cargo 依赖。生成本机 HLS 样片还需带 libx264 的 FFmpeg（在 PATH 中或通过 UZ_FFMPEG 指定可执行文件）。
+
+本机可直接用（已验证带 libx264，ffmpeg 6.1.1）：
+
+```
+set UZ_FFMPEG=D:\Program Files\loomy\resources\ffmpeg-static\ffmpeg.exe
+```
+
+Playwright 自带的 `ffmpeg-win64.exe` **不能用**：编译时
+`--disable-everything --enable-muxer=webm`，没有 libx264。
+
+测试分组启动临时桌面窗口，不要手动操作。构建使用 Cargo.lock，不下载依赖。
+
+**本机必需 `--no-sandbox`**（2026-12-14 复核）。这台机器的 WebView2 渲染进程沙箱起不来，缺了它页面白屏：CDP 能连上、`Page.captureScreenshot` 也能出图，但 `Runtime.evaluate` 永不返回（渲染进程死锁）。参数必须同时写在两处：
+
+- `tauri.conf.json` 的 `additionalBrowserArgs`——用户双击 exe 时只有这里生效；
+- 各测试脚本的 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`——该环境变量会**覆盖**配置文件，脚本里不写就等于用别的参数在测，测不出用户实际会遇到的白屏。
+
+复核脚本：`python tests/check_real_config.py <port>`。它刻意**不设**环境变量，只让配置文件生效，走的就是用户双击的路径。
+
+| 检查 | 覆盖 | 未覆盖 |
+| --- | --- | --- |
+| cargo test | 解析、缓存、过滤、存储策略、写失败回滚等 | 实际视频解码 |
+| tests/ux_flow.py | 真实前端配合可控返回顺序、模拟时间轴；缺图、收藏、历史、键盘、换线、过期响应、导入、表单错误、连播、按影片续看、文字选择 | Rust 命令与实际网络 |
+| tests/desktop_smoke.py | release EXE、临时用户目录、本机 CMS、VP8 和 H.264/fMP4 HLS，核对磁盘资料、线路、进度、无跨域头清单和失效回退 | 公网 HLS、硬件解码、遥控器 |
+| tests/preload_smoke.py | 真实桌面进程，合成 AES-128、故障回源、拖动抢占、慢片补救与临时文件清理 | 全片弱网长测、所有外部线路 |
+| tests/seg_e2e.py | 真实 HLS 分片、真实落盘、每片只请求一次、换集/关闭/按钮清理 | 公网 CDN 的分片失序与 302 |
+| tests/cat_e2e.py | 真实 EXE + 真实源站，点分类看卡片是否真的变 | 源站改版后的参数名 |
+| tests/check_real_config.py | 不设环境变量、只走配置文件的白屏检测 | 无 |
+
+`--no-sandbox` 的参数对照实验最初由 `tests/diag_blank.py` 完成，该脚本在
+2026-12-14 清理时删除（一次性探针，结论已固化进 `check_real_config.py`
+和本文档的对照表）。需要重做实验时按本文档那张表手动跑即可。
+
+## 后续版本的验收目标（未交付）
+
+1. **找片与换源**：按片名、年份、季和版本聚合同片候选，保留手动切源；同名不同年份不误合并。准备中途断流和失效地址，实测 HLS 重试上限、切源和进度保持。增加搜索历史的独立隐私开关。
+2. **追剧中心**：支持在看、想看、已看完，按剧集差异标记更新。引入可取消的自动连播、逐剧片头片尾设置、断点撤销和单条历史删除撤销。完成状态与手动回看分开处理。
+3. **客厅模式**：所有页面仅用方向键、确认与返回即可操作；100%～200% 系统缩放、遥控器、长片名、多语言与高对比度实测。保留现有桌面快捷键。
+4. **可恢复的个人片库**：引入单实例保护、版本化数据迁移、损坏文件恢复向导、可验证的导出与还原。交付前做强制退出、磁盘满、旧版本升级与回滚演练。
+5. **工程治理**：统一管理前后端源码，提取独立播放器生命周期模块，新增长时播放资源占用检查及自动化发布检查。任何新功能都要同时交付失效路径和回归用例。
+
+## 1.8.3 复核记录（2026-12-14）
+
+拿到 `UZLite-1.8.3-source.zip` 后与工作区做了逐字节对比：`frontend/` 与
+`uzlite/` 共同文件 **0 处差异**，工作区就是 1.8.3。复核发现一处回归并修复。
+
+### 回归：`--no-sandbox` 在升级中丢失
+
+`tauri.conf.json` 的 `additionalBrowserArgs` 在 1.7.0 到 1.8.3 的每个源码包里
+都是 `--disable-gpu --disable-gpu-compositing`，没有 `--no-sandbox`。而这台机器
+缺了它会白屏。
+
+**为什么之前的测试没发现**：测试脚本自己设了
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`，该环境变量**覆盖**配置文件。所以
+测试跑的是脚本里的参数，用户双击 exe 跑的是配置文件里的参数——两条路径。
+
+**实测对照**（`tests/check_real_config.py`，不设环境变量）：
+
+| 配置文件里的参数 | 结果 |
+| --- | --- |
+| `--disable-gpu --disable-gpu-compositing` | 白屏（`Runtime.enable` 超时，渲染进程死锁） |
+| 追加 `--no-sandbox` | 正常（`ready:complete`, 8 张卡片, 6 个导航项） |
+
+**修复**：`tauri.conf.json` 加 `--no-sandbox`；三个测试脚本
+（`cat_e2e.py` / `seg_e2e.py` / `desktop_smoke.py`）的启动参数也补上，
+避免测试路径和用户路径再次分叉。
+
+### 一个被撤回的错误结论
+
+复核过程中曾用固定端口 9355 跑对照实验，得出「`--no-sandbox` 仍是唯一
+有效因子」，随后重跑却三种配置全部正常。原因不是白屏，而是**上一个进程
+没退干净、端口仍被占用**，新进程连不上调试端口，被误读成白屏。
+
+改用动态端口 + 等端口释放（`free_port()` / `wait_port_gone()`）后结果稳定。
+教训：白屏的判据只能是 `Runtime.evaluate` 是否返回，而「连不上 CDP」和
+「evaluate 超时」必须分开报，否则会把端口问题算到白屏头上。
+
+### 1.8.3 验证结果
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo build --release` | 通过（仅 `parsebench` 有 dead_code 警告） |
+| `cargo test --lib` | 76 passed |
+| `tests/ux_flow.py` | 45 passed（含连播、按影片续看、文字选择） |
+| `tests/cat_e2e.py 360` | 5 个分类返回 5 种不同首片 |
+| `tests/check_real_config.py` | 加 `--no-sandbox` 后正常 |
+| `tests/desktop_smoke.py` | 12 passed（含 `xml_source` 项） |
+| `tests/preload_smoke.py` | 10 passed |
+| `tests/seg_e2e.py` | 10 passed / 0 failed |
+
+全部测试窗口静默运行（`tests/_quiet.py`），不弹到前台。
+
+### 关于「缺 ffmpeg」这个错误结论（必须记住）
+上一版这一栏写的是「**未执行**——本机无带 libx264 的 FFmpeg」。**这是错的。**
+
+当时的检查只做了两件事：`command -v ffmpeg`（不在 PATH）、
+试了 Playwright 自带的 `ffmpeg-win64.exe`（`--disable-everything
+--enable-muxer=webm`，确实没有 libx264）。然后就下了结论。
+
+全盘搜索后本机实际有 **13 个 ffmpeg.exe**，其中 4 个带 libx264：
+
+| 路径 | 体积 |
+| --- | --- |
+| `F:/AI/chatgpt/聊天项目/晴屿 v1.4/QingYu/tools/ffmpeg.exe` | 105 MB |
+| `D:/Program Files/loomy/resources/ffmpeg-static/ffmpeg.exe` | 82 MB |
+| `D:/Program Files/loomy/resources/app.asar.unpacked/node_modules/ffmpeg-static/ffmpeg.exe` | 82 MB |
+| `F:/AI/workbuddy/M73/_ui_test/package/ffmpeg.exe` | 64 MB |
+
+用 `D:/Program Files/loomy/resources/ffmpeg-static/ffmpeg.exe`
+（ffmpeg 6.1.1 gyan.dev essentials build）作为 `UZ_FFMPEG`，
+三个测试一次全过，无需改动任何代码。
+
+**教训**：说「环境缺某个依赖」之前必须全盘搜索 + 逐个验证能力。
+只查 PATH 就宣布跑不了，是把自己的懒惰说成环境问题。
+
+### 真实缺陷：拖动音量条时音量自己跑（2026-12-14 修复）
+
+跑 `desktop_smoke.py` 时稳定复现：音量拖到 40%，`PL.video.volume` 却是 0.15。
+
+**证据（E1，插桩记录 pointer 事件时的元素 rect）**
+
+| 时刻 | `#pl-vol` left | `#pl-vol` top | 算出的音量 |
+| --- | --- | --- | --- |
+| pointerdown @307 | 256 | 606 | 0.80 |
+| pointermove @305 | 256 | 610 | 0.77 |
+| pointermove @303 | **272** | **669** | 0.48 |
+| pointerup @282 | 272 | 669 | **0.15** |
+
+`(282-272)/64 = 0.156`，与实测 0.15 完全吻合。
+
+**根因（E2）**
+
+`.pl-ctrl` 的 CSS 是 `transition: opacity .2s, transform .2s`，初始
+`transform: translateY(10px)`。鼠标进入控制区后它开始过渡到 0，这 0.2 秒里
+`getBoundingClientRect()` 每帧都在变。`plBindSlider.apply()` 却在**每次
+pointermove** 都重取 rect，于是同一个鼠标位置算出的比例一直在漂。
+
+不是测试脆弱，是产品缺陷：用户拖音量条时手没动，音量会自己跳。
+
+**修复（E3）**
+
+`plBindSlider` 在 `pointerdown` 那一刻把 rect 存进 `PL.drag.rect`，
+拖动期间不再重算：
+
+```js
+function apply(e) {
+  const r = PL.drag?.rect || track.getBoundingClientRect();
+  ...
+}
+```
+
+**验证（E4）**
+
+连跑 3 次 `desktop_smoke.py`，每次 12 项全通过，音量稳定 0.400000095。
+注意日志里 `#pl-vol` 的 `x` 仍在 255.9 / 271.9 之间变化——正是这个漂移
+以前会把音量算错，现在不影响结果。
+
+### 测试窗口不再弹到前台
+
+用户反馈测试窗口弹出干扰操作。`tests/_quiet.py` 的 `launch_quiet()`
+在进程起来后把窗口 `MoveWindow` 到 (-32000, -32000)。
+
+- 不用 `STARTUPINFO.wShowWindow`：实测 `SW_SHOWNOACTIVATE` 与
+  `MoveWindow` 组合会让 WebView2 起不来（进程活着、窗口句柄在，
+  但调试端口不监听）。单用 MoveWindow 正常。
+- 不用 `SW_HIDE`：Chromium 对不可见窗口会停绘制
+  （CalculateNativeWinOcclusion），测试拿不到真实画面。屏幕外的窗口
+  仍算「可见」，`document.visibilityState` 实测为 `visible`。
+
+接入点：`desktop_smoke.launch`、`seg_e2e`、`cat_e2e`、`check_real_config`。
+`preload_smoke` 复用 `desktop_smoke.launch`，自动继承。
+
+## 1.8.4（2026-12-14）
+
+只做一件事：修掉 1.8.3 拖动音量条时音量自己跳的缺陷。没有新功能。
+
+### 改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `frontend/app.js` | `plBindSlider` 在 pointerdown 锁定 rect，拖动期间不重算 |
+| `Cargo.toml` / `tauri.conf.json` | 版本号 1.8.3 -> 1.8.4 |
+| `tests/desktop_smoke.py` | 版本断言同步为 1.8.4 |
+
+### 为什么单独发一版
+
+`dist/UZLite-1.8.3.exe`（md5 `a97a3d4f0bc713177ae3c3fac26369a2`）
+是用户已经拿到的包，保持原样不动。修复版另存为
+`dist/UZLite-1.8.4.exe`（md5 `022224523437018315dad22b800e84b6`），
+两个文件并存，谁是哪版一目了然。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test --offline` | 76 passed |
+| `tests/ux_flow.py` | 45 passed |
+| `tests/desktop_smoke.py` | 12 passed（含 1.8.4 版本断言） |
+| `tests/preload_smoke.py` | 10 passed |
+| `tests/seg_e2e.py` | 10 passed / 0 failed |
+| `verify.ps1` 全链路 | exit=0 |
+
+### 注意：改版本号后 `--locked` 会失败
+
+`cargo build --release --locked` 在版本号变化后会报
+「cannot update the lock file」。这是 `Cargo.lock` 里记着
+`name = "uzlite"` 的 version，改 `Cargo.toml` 就必须同步。
+先用 `cargo build --offline`（不加 `--locked`）更新 lock，
+之后 `--locked` 才能正常用。
+
+## 清理记录（2026-12-14）
+
+按用户确认的 A+B+C 执行。原则：源码和 exe 走回收站（可恢复），
+构建缓存永久删除（可重建）。
+
+### 永久删除
+
+| 项 | 体积 |
+| --- | --- |
+| `target/`（`cargo clean`） | 6.5 GiB / 13,120 文件 |
+
+### 送回收站
+
+| 项 | 数量 |
+| --- | --- |
+| 根目录一次性诊断脚本（`cdp_*` / `gui_*` / `diag_*` / `verify_xml_*` / `capture_*` 等） | 26 |
+| `dist/` 历史版本（1.7.0–1.8.2 + 旧 `uzlite.exe`） | 7 |
+| `shot_*.bmp` 截图、`verify_cdp.png`、`verify_final.png` | 6 |
+| `verify_xg.html` / `verify_xg_home.html`（生成的验证页） | 2 |
+| `tests_data_list.xml`（与 `tests_data/list_slim.xml` 逐字节相同） | 1 |
+| `tauri.conf.json.bak`（1.6.45 旧配置）、两个空/日志文件 | 3 |
+
+体积：6.7 GiB -> 约 30 MiB（含重新构建的 target）。
+
+### 明确保留
+
+- `tests_data/` — `src/vod.rs:1205` 用 `include_bytes!` 编译进二进制，删了编译不过
+- `test_data/` — `parsebench` / `e2ebench` 的默认数据源
+- `gen/schemas/` — Tauri 构建需要
+- `dist/UZLite-1.8.3.exe` + `dist/UZLite-1.8.4.exe`
+- 所有 `.md` 文档（含历史记录，是证据）
+
+### 清理后验证
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo build --release --locked` | 成功（全量重编译 4m40s） |
+| `tests/ux_flow.py` | 45 passed |
+| `tests/desktop_smoke.py` | 12 passed |
+| `tests/preload_smoke.py` | 10 passed |
+| `tests/seg_e2e.py` | 10 passed |
+
+### 文档同步
+
+删掉的脚本在四份文档里被引用，已逐一加注说明「已删除、在回收站、
+需要时重写」，避免后来者照着跑却发现文件不存在：
+`BENCHMARK.md`（bench_server）、`OPTIMIZE.md`（gen_bench_data +
+bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
+`XG_TEST_REPORT.md`（xg_test_server）。同时修掉了覆盖矩阵里对
+已不存在的 `tests/diag_blank.py` 的引用。
