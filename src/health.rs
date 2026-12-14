@@ -82,6 +82,15 @@ pub fn record_ok(name: &str, ms: i64) {
     h.last_error.clear();
 }
 
+// 搜索是可选能力，失败需要提示，但不能据此熔断首页和分类。
+pub fn record_search_fail(name: &str, err: &str) {
+    let mut g = lock();
+    let h = g.entry(name.to_string()).or_default();
+    h.fail += 1;
+    h.last_ms = -1;
+    h.last_error = format!("搜索：{}", err.chars().take(120).collect::<String>());
+}
+
 /// 记录一次失败
 pub fn record_fail(name: &str, err: &str) {
     // 429 不是「源坏了」，是「我们请求太密」。这种情况熔断 5 分钟反而更糟：
@@ -166,6 +175,17 @@ fn clear_one(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_search_failures_do_not_trip_catalog() {
+        let name = "mixed-search-down";
+        clear_one(name);
+        for _ in 0..=FAIL_THRESHOLD {
+            record_search_fail(name, "服务不可用");
+        }
+        assert!(!is_tripped(name));
+        clear_one(name);
+    }
 
     #[test]
     fn trips_after_threshold() {

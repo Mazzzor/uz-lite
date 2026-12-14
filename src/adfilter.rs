@@ -12,12 +12,29 @@ pub fn set(classes: Vec<String>) {
 }
 
 pub fn blocked(type_name: &str) -> bool {
+    matches_rules(type_name, &block().lock().unwrap())
+}
+
+fn matches_rules(type_name: &str, rules: &[String]) -> bool {
     if type_name.is_empty() {
         return false;
     }
-    block()
-        .lock()
-        .unwrap()
+    rules
         .iter()
-        .any(|k| type_name.contains(k) || k.contains(type_name))
+        .map(|k| k.trim())
+        .any(|k| !k.is_empty() && type_name.contains(k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_rules_only_match_nonempty_keywords_in_category() {
+        let rules = vec![" 电影预告 ".to_owned(), "".to_owned(), "   ".to_owned()];
+        assert!(!matches_rules("动作片", &rules));
+        assert!(!matches_rules("电影", &rules[..1]));
+        assert!(matches_rules("最新电影预告片", &rules));
+        assert!(!matches_rules("", &rules));
+    }
 }

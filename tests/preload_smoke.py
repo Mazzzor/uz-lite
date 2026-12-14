@@ -33,11 +33,39 @@ class VideoFixture(Fixture):
     def do_GET(self):
         s = self.server
         path = urlsplit(self.path).path
+        # Simulate a transient failure on the browser path only. The rest of
+        # the episode can finish downloading before the missing input arrives.
+        name = path.rsplit('/',1)[-1]
+        if name == s.fault:
+            browser = bool(self.headers.get('Origin'))
+            s.attempts.append(browser)
+            if browser or (s.fault == '0.m4s' and len(s.attempts) <= 2):
+                if browser: time.sleep(3.5 if s.stall_key else .35)
+                self.send_response(503)
+                self.send_header('Access-Control-Allow-Origin','*')
+                self.end_headers()
+                return
         if path.endswith('.m4s'):
             i = int(Path(path).stem)
             s.hits.append(i)
             if s.offline:
                 self.send_error(503)
+                return
+            if s.trickle and i == 0:
+                # A slow but healthy transfer must not race a duplicate or fall back at 3.2s.
+                data = s.hls['0.m4s']
+                self.send_response(200)
+                self.send_header('Content-Type','video/mp4')
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('Access-Control-Allow-Origin','*')
+                self.end_headers()
+                try:
+                    for part in range(9):
+                        if part: time.sleep(.5)
+                        self.wfile.write(data[len(data)*part//9:len(data)*(part+1)//9])
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
                 return
             if s.rescue and i == 0 and s.hits.count(0) == 1:
                 s.release.wait(9)
@@ -72,7 +100,19 @@ def exercise(page, s, root, mode):
         first = time.perf_counter()-start
         print(mode, 'first frame + 0.1s:', round(first,3), 'seconds')
         page.wait_for_function("!!segSession")
-        if mode == 'seek':
+        if s.fault:
+            page.wait_for_function("playback?.track?.current?.done===15",timeout=4000)
+            assert s.manifests == ['/parsed/playlist.php'], s.manifests
+            assert s.attempts == ([False,False,True,False] if s.fault=='0.m4s' else [True,False]), s.attempts
+            data = list(root.glob('UZLite/seg/*/data.bin'))
+            assert len(data)==1 and data[0].stat().st_size == sum(len(s.hls[f'{i}.m4s']) for i in range(15))
+            assert Counter(s.hits) == Counter(range(15)), s.hits
+            assert page.evaluate("PL.video.currentTime>0 && !PL.video.error")
+            print('PASS same session recovery:', s.fault, 'browser flags:', s.attempts)
+        elif mode == 'trickle':
+            assert first >= 4 and s.hits.count(0)==1, (first,s.hits)
+            print('PASS continuous 4s segment: one request, no rescue or browser duplicate')
+        elif mode == 'seek':
             page.wait_for_function("document.querySelector('#seg-stats').textContent.includes('MB') || document.querySelector('#seg-stats').textContent.includes('KB') || document.querySelector('#seg-stats').textContent.includes(' B/s')")
             assert 12 not in s.hits, s.hits
             start = time.perf_counter()
@@ -129,7 +169,8 @@ def main():
         base=Path(temp)
         video=make_clip(base/'clip.webm')
         media=make_hls(base)
-        for mode in ['aes','seek','fallback','rescue']:
+        faults = {'key-outage':'sample.key','key-stall':'sample.key','init-outage':'init.mp4','media-outage':'0.m4s'}
+        for mode in [*faults,'trickle','aes','seek','fallback','rescue']:
             with ThreadingHTTPServer(('127.0.0.1',0),VideoFixture) as s:
                 s.video=video
                 s.use_hls=True
@@ -138,17 +179,20 @@ def main():
                 thread.start()
                 s.release=threading.Event()
                 s.offline=False
+                s.trickle=mode=='trickle'
                 s.slow=mode=='seek'
                 s.miss=mode=='fallback'
                 s.rescue=mode=='rescue'
-                s.hls=encrypted(media) if mode=='aes' else media
+                s.fault,s.attempts=faults.get(mode),[]
+                s.stall_key = mode=='key-stall'
+                s.hls=encrypted(media) if mode in ('aes','key-outage','key-stall') else media
                 s.hits,s.manifests,s.resolutions=[],[],[]
                 root=base/mode
                 cfg=root/'UZLite/state.json'
                 cfg.parent.mkdir(parents=True)
                 origin=f'http://127.0.0.1:{s.server_port}'
                 src=dict(name='demo',api=origin+'/cms',enabled=True)
-                parser=dict(name='demo',template=origin+'/resolve?url={url}',enabled=mode=='aes',weight=0)
+                parser=dict(name='demo',template=origin+'/resolve?url={url}',enabled=mode=='aes' or mode in faults,weight=0)
                 prefs=dict(speed=1,danmu=False,ad_filter=True,history=False,tv_mode=False,font_scale=1,block_classes=[])
                 cfg.write_text(json.dumps(dict(sources=[src],settings=prefs,history=[],favorites=[],parses=[parser])),encoding='utf-8')
                 try:

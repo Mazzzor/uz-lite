@@ -1,5 +1,5 @@
 //! hls.js 已经选定清晰度并解析了重定向、媒体序号及相对路径。
-//! Rust 只消费选定的媒体 URL，不再发第二次清单请求，也不接收密钥。
+//! Rust 不再发第二次清单请求；辅助输入另行校验，不进入预加载队列。
 use url::Url;
 
 pub fn validate(urls: &[String], start: usize) -> Result<(), String> {

@@ -168,11 +168,14 @@ mod tests {
 
     #[test]
     fn cache_hit_and_expire() {
-        let c: TtlCache<String, i32> = TtlCache::new(Duration::from_millis(120), 16);
-        c.put("a".into(), 1);
-        assert_eq!(c.get(&"a".into()), Some(1));
-        std::thread::sleep(Duration::from_millis(180));
-        assert_eq!(c.get(&"a".into()), None, "过期后应为 None");
+        // 不依赖繁忙构建机能否在 120ms 内调度测试线程。
+        let key = String::from("a");
+        let c = TtlCache::new(Duration::from_secs(60), 16);
+        c.put(key.clone(), 1);
+        assert_eq!(c.get(&key), Some(1));
+        c.map.lock().unwrap().get_mut(&key).unwrap().expires = Instant::now();
+        assert_eq!(c.get(&key), None, "过期后应为 None");
+        assert!(c.is_empty());
     }
 
     #[test]

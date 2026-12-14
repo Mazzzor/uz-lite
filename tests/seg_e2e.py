@@ -226,7 +226,7 @@ def main():
             STATE.sources = cur;
             return cur.length;
         }})()''')
-        check(n and n > 0, f'注入源成功（{n} 个）', '注入源失败')
+        check(n == 1, f'仅有本次注入的本地源（{n} 个）', f'非预期源数量：{n}')
 
         # 先单独确认后端能解析出线路与剧集：这是 SegFast 的前置条件，
         # 失败时给出明确原因，而不是让后面的「目录未建立」掩盖真问题。

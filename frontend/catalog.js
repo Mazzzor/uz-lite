@@ -27,8 +27,7 @@ function sourceEditor(current, sources, commit) {
   dialog.setAttribute('aria-labelledby','editor-title');
   dialog.innerHTML = `<form>
     <h2 id="editor-title">${current ? '编辑' : '新增'}视频源</h2>
-    ${current ? '' : '<button id="preset-xigua" class="chip" type="button">填入西瓜 XML</button>'}
-    <label>采集地址<input type="url" name="api" placeholder="https://example.org/api.php/provide/vod" required autofocus></label>
+    <label>采集地址<input type="url" name="api" placeholder="请填写自己的 HTTP 或 HTTPS 接口地址" required autofocus></label>
     <label>接口格式<select name="format">
       <option value="auto">自动识别（推荐）</option>
       <option value="json">JSON</option>
@@ -62,15 +61,6 @@ function sourceEditor(current, sources, commit) {
   picker.onchange = tip;
   apiInput.oninput = tip;
   tip();
-  if (!current) {
-    form.querySelector('#preset-xigua').onclick = () => {
-      apiInput.value = 'https://caiji.xgzyapi.com/api.php/provide/vod/from/xiguam3u8/at/xml/';
-      picker.value = 'xml';
-      fields.namedItem('label').value = '西瓜资源';
-      fields.namedItem('name').value = 'xgzy';
-      tip();
-    };
-  }
   dialog.addEventListener('close', () => dialog.remove(), {once:true});
   form.querySelector('#source-cancel').onclick = () => dialog.close();
   form.onsubmit = async event => {
@@ -82,7 +72,17 @@ function sourceEditor(current, sources, commit) {
       message.textContent = '请输入完整的 HTTP 或 HTTPS 地址。';
       return;
     }
-    const name = current?.name || value('name') || new URL(api).host;
+    let name = current?.name || value('name') || new URL(api).host;
+    // 同一主机的 JSON / XML 接口可分别添加，已有标识及其历史关联保持不变。
+    if (!current && !value('name') && sources.some(s => s.name === name)) {
+      const base = name + '-' + picker.value;
+      name = base;
+      for (let n=2; sources.some(s => s.name === name); n++) name = base + '-' + n;
+    }
+    if (!current && sources.some(s => s.api === api && (s.format || 'auto') === picker.value)) {
+      message.textContent = '已存在相同地址和格式的视频源。';
+      return;
+    }
     if (name.includes('|') || sources.some(x => x !== current && x.name === name)) {
       message.textContent = '标识已存在或包含竖线，请换一个标识。';
       return;

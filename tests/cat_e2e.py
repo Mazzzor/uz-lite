@@ -8,8 +8,7 @@
     的影片名必须不同。不看任何内部计数器。
 
 用法：
-    python tests/cat_e2e.py             # 用 360 源
-    python tests/cat_e2e.py 百度云        # 指定源
+    python tests/cat_e2e.py <测试接口地址>  # 仅写入本次临时配置
 """
 import json
 import os
@@ -93,7 +92,9 @@ class Js:
 def main():
     if not EXE.exists():
         sys.exit(f'找不到 {EXE}，先 cargo build --bin uzlite')
-    target = sys.argv[1] if len(sys.argv) > 1 else '360'
+    if len(sys.argv) != 2 or not sys.argv[1].startswith(('https://','http://')):
+        sys.exit('请提供本次测试使用的 HTTP(S) 接口地址')
+    api, target = sys.argv[1], 'test-source'
 
     tmp = tempfile.mkdtemp(prefix='uzcat_')
     profile = Path(tmp) / 'profile'
@@ -131,53 +132,25 @@ def main():
             40, 0.4, '前端初始化')
         print('    前端已初始化')
 
-        # 切到目标源
-        n = js.eval(f'''(async () => {{
-            const s = STATE.sources.find(x => x.name === {json.dumps(target)});
-            if (!s) return -1;
-            s.enabled = true;
-            await invoke('set_sources', {{sources: STATE.sources}});
-            return STATE.sources.length;
-        }})()''')
-        check(n and n > 0, f'目标源已启用（共 {n} 个源）', f'找不到源 {target}')
-        if not n or n < 0:
-            return
+        # 首次启动无内置源，只有命令行指定的测试接口参与本次测试。
+        source = dict(name=target, api=api, enabled=True, format='auto')
+        n = js.eval(f"""(async () => {{
+            if (STATE.sources.length) return -1;
+            const sources = [{json.dumps(source)}];
+            await invoke('set_sources', {{sources}});
+            STATE.sources = sources;
+            return sources.length;
+        }})()""")
+        check(n == 1, '仅启用本次测试源', '临时配置不为空或测试源未加载')
+        if n != 1:
+            raise AssertionError('未能建立独立测试配置')
 
         # 进分类页
         js.eval("(() => { const b=document.querySelector('nav [data-nav=\"cat\"]'); b&&b.click(); return 1 })()")
         wait(lambda: js.eval("document.querySelectorAll('#cat-list button').length > 0"),
              40, 0.4, '分类列表出现')
 
-        # 必须显式切换源下拉框。renderCat 的默认逻辑是
-        # `if (!catSrc || ...) catSrc = enabled[0].name`——不操作下拉框的话
-        # 无论上面启用了哪个源，分类页永远停在第一个源上。
-        # 这个坑会让「换个源验证」变成「又测了一遍第一个源」，是假绿。
-        prev_first = js.eval(
-            "(typeof catClasses!=='undefined'&&catClasses[0])?catClasses[0].type_name:''")
-        switched = js.eval(f'''(async () => {{
-            const sel = document.querySelector('#cat-src');
-            if (!sel) return 'no-select';
-            if (!Array.from(sel.options).some(o => o.value === {json.dumps(target)}))
-                return 'not-in-options';
-            sel.value = {json.dumps(target)};
-            sel.dispatchEvent(new Event('change'));
-            return 'ok';
-        }})()''')
-        check(switched == 'ok', f'已切到源 {target}', f'切换源失败：{switched}')
-        if switched != 'ok':
-            return
-        # 切源会重新拉分类。**不能**只等 `#cat-list button` 出现——
-        # 旧列表在 loadClasses 期间不会被清空，那个条件立刻满足，
-        # 结果读到的是上一个源的分类（表现为「切了源但结果和之前一样」，
-        # 极容易误判成 bug 没修好）。必须等 catClasses 真的换掉。
-        try:
-            wait(lambda: js.eval(
-                f"(function(){{try{{return typeof catClasses!=='undefined'"
-                f"&&catClasses.length>0&&catClasses[0].type_name"
-                f"!=={json.dumps(prev_first)}}}catch(e){{return false}}}})()"),
-                40, 0.5, '分类数据刷新')
-        except AssertionError:
-            print('    （分类数据未刷新，继续用当前列表验证）')
+        # 当前只有一个显式注入的源，确认页面选中的正是该源。
         cur = js.eval("document.querySelector('#cat-src')?.value || ''")
         check(cur == target, f'当前源确认为 {cur}', f'当前源是 {cur}，不是 {target}')
         if cur != target:

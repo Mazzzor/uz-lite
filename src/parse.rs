@@ -17,20 +17,54 @@
 use serde::Deserialize;
 use std::borrow::Cow;
 
+// 保留普通字符串的零拷贝路径。部分 CMS 的年份、评分是数字，空字段为 null。
+fn text<'de: 'a, 'a, D: serde::Deserializer<'de>>(d: D) -> Result<Cow<'a, str>, D::Error> {
+    struct Text;
+    impl<'de> serde::de::Visitor<'de> for Text {
+        type Value = Cow<'de, str>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("string, number or null")
+        }
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(v))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v.to_owned()))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(""))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v.to_string()))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v.to_string()))
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v.to_string()))
+        }
+    }
+    d.deserialize_any(Text)
+}
+
+pub(crate) fn owned_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    text(d).map(Cow::into_owned)
+}
+
 /// 列表页精简视图（无转义零拷贝，有转义自动分配）
 #[derive(Deserialize, Debug, Default, Clone)]
 pub struct CardBorrow<'a> {
     #[serde(rename = "vod_id", default, deserialize_with = "de_id")]
     pub id: String,
-    #[serde(rename = "vod_name", default, borrow)]
+    #[serde(rename = "vod_name", default, borrow, deserialize_with = "text")]
     pub name: Cow<'a, str>,
-    #[serde(rename = "vod_pic", default, borrow)]
+    #[serde(rename = "vod_pic", default, borrow, deserialize_with = "text")]
     pub pic: Cow<'a, str>,
-    #[serde(rename = "vod_remarks", default, borrow)]
+    #[serde(rename = "vod_remarks", default, borrow, deserialize_with = "text")]
     pub remarks: Cow<'a, str>,
-    #[serde(rename = "type_name", default, borrow)]
+    #[serde(rename = "type_name", default, borrow, deserialize_with = "text")]
     pub type_name: Cow<'a, str>,
-    #[serde(rename = "vod_year", default, borrow)]
+    #[serde(rename = "vod_year", default, borrow, deserialize_with = "text")]
     pub year: Cow<'a, str>,
 }
 
@@ -55,7 +89,7 @@ where
 /// 统一用自定义反序列化成 u64，取不到就当 0。
 #[derive(Deserialize, Debug, Default)]
 pub struct ListResp<'a> {
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "null_vec")]
     pub list: Vec<CardBorrow<'a>>,
     #[serde(default, deserialize_with = "de_u64")]
     pub total: u64,
@@ -77,12 +111,21 @@ where
     })
 }
 
+// 部分源以 null 表示无列表或无分类，与缺少字段、空数组等价。
+fn null_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
 /// 分类（借用）
 #[derive(Deserialize, Debug, Default, Clone)]
 pub struct ClassBorrow<'a> {
     #[serde(rename = "type_id", default, deserialize_with = "de_id")]
     pub type_id: String,
-    #[serde(rename = "type_name", default, borrow)]
+    #[serde(rename = "type_name", default, borrow, deserialize_with = "text")]
     pub type_name: Cow<'a, str>,
     /// 父分类 id。JSON 源里字段名有 `type_pid` 和 `type_id_1` 两种写法，
     /// 缺失时为 0（顶层分类）。用于前端过滤查不到数据的父分类。
@@ -94,7 +137,7 @@ pub struct ClassBorrow<'a> {
 
 #[derive(Deserialize, Debug, Default)]
 pub struct ClassResp<'a> {
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "null_vec")]
     pub class: Vec<ClassBorrow<'a>>,
 }
 

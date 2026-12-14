@@ -8,6 +8,11 @@
 !/dist/UZLite-1.8.6.exe
 !/dist/UZLite-1.8.7.exe
 !/dist/UZLite-1.8.8.exe
+!/dist/UZLite-1.8.9.exe
+!/dist/UZLite-1.8.10.exe
+!/dist/UZLite-1.8.11.exe
+!/dist/UZLite-1.8.12.exe
+!/dist/UZLite-1.8.13.exe
 
 # 诊断截图（每次跑 UI 测试都会生成一批）
 /shots/

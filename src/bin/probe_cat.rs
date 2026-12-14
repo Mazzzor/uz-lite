@@ -1,14 +1,13 @@
 //! 分类参数名探测的诊断工具。
 //!
-//! 用法：`cargo run --bin probe_cat -- 360`
+//! 用法：`cargo run --bin probe_cat -- <已配置的源标识>`
 //!
 //! 输出：
 //!   1. 该源分类列表里父/子分类的分布；
 //!   2. 每个候选参数名 + 探针 id 的「首条 id / 总数」；
 //!   3. 最终 `browse()` 对若干真实子分类的返回，用于判断是否真的区分。
 
-use uzlite::model::AppState;
-use uzlite::model::Source;
+use uzlite::store;
 use uzlite::vod;
 
 fn id_str(v: &serde_json::Value) -> String {
@@ -21,11 +20,15 @@ fn id_str(v: &serde_json::Value) -> String {
 
 #[tokio::main]
 async fn main() {
-    let name = std::env::args().nth(1).unwrap_or_else(|| "360".into());
-    let all: Vec<Source> = AppState::default().sources;
+    let Some(name) = std::env::args().nth(1).filter(|s| !s.trim().is_empty()) else {
+        eprintln!("请指定已配置的源标识");
+        std::process::exit(2);
+    };
+    store::init();
+    let all = store::enabled_sources(None);
     let Some(src) = all
         .iter()
-        .find(|s| s.name == name || s.name.starts_with(&name))
+        .find(|s| s.name == name)
         .cloned()
     else {
         eprintln!(
@@ -34,7 +37,7 @@ async fn main() {
         );
         std::process::exit(1);
     };
-    println!("源: {}  {}", src.name, src.api);
+    println!("源: {}", src.name);
 
     // ---- 1. 分类分布 ----
     let cls = vod::try_classes(&src).await.unwrap_or_default();

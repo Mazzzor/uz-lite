@@ -121,6 +121,9 @@ pub fn looks_like_xml(bytes: &[u8]) -> bool {
 fn inner<'a>(src: &'a str, tag: &str) -> Option<&'a str> {
     let open = find_open_tag(src, tag)?;
     let after_open = open.1;
+    if src[open.0..after_open].ends_with("/>") {
+        return Some("");
+    }
     let close = format!("</{}>", tag);
     let end = src[after_open..].find(&close)? + after_open;
     Some(&src[after_open..end])
@@ -230,16 +233,29 @@ fn unescape(s: &str) -> String {
     out
 }
 
-/// 取出某个开标签上的属性值，如 `<list pagecount="3848">` → `pagecount` → "3848"
-fn attr(src: &str, tag: &str, key: &str) -> Option<String> {
-    let (start, _) = find_open_tag(src, tag)?;
-    let gt = src[start..].find('>')? + start;
-    let tag_str = &src[start..gt];
-    let pat = format!("{}=\"", key);
-    let p = tag_str.find(&pat)? + pat.len();
-    let rest = &tag_str[p..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+// 按完整属性名读取，避免把 pid/type_id 中的 id 当作分类编号。
+fn attribute<'a>(head: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = head.get(head.find(char::is_whitespace)?..)?;
+    loop {
+        rest = rest.trim_start();
+        let end = rest.find(|c: char| c.is_whitespace() || c == '=')?;
+        let name = &rest[..end];
+        rest = rest[end..].trim_start().strip_prefix('=')?.trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let (value, tail) = rest[1..].split_once(quote)?;
+        if name == key {
+            return Some(value.trim());
+        }
+        rest = tail;
+    }
+}
+
+fn attr<'a>(src: &'a str, tag: &str, key: &str) -> Option<&'a str> {
+    let (start, end) = find_open_tag(src, tag)?;
+    attribute(&src[start..end], key)
 }
 
 /// 把 `<list ...>...</list>` 切成一个个 `<video>...</video>`
@@ -318,22 +334,24 @@ fn parse_video(blk: &str) -> XmlVod {
     let mut froms = Vec::new();
     let mut urls = Vec::new();
     let mut rest = blk;
-    while let Some(p) = rest.find("<dd") {
-        let start = p;
-        let Some(gt_rel) = rest[start..].find('>') else { break };
+    while let Some(start) = find_tag_from(rest, 0, "dd") {
+        let Some(gt_rel) = rest[start..].find('>') else {
+            break;
+        };
         let body_start = start + gt_rel + 1;
-        let Some(end_rel) = rest[body_start..].find("</dd>") else { break };
         let head = &rest[start..body_start];
+        if head.ends_with("/>") {
+            rest = &rest[body_start..];
+            continue;
+        }
+        let Some(end_rel) = rest[body_start..].find("</dd>") else {
+            break;
+        };
         let body = &rest[body_start..body_start + end_rel];
-        // 取 flag 属性
-        let flag = head
-            .find("flag=\"")
-            .map(|q| {
-                let r = &head[q + 6..];
-                r.find('"').map(|e| r[..e].to_string()).unwrap_or_default()
-            })
+        let flag = attribute(head, "flag")
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "默认线路".to_string());
+            .unwrap_or("默认线路")
+            .to_owned();
         froms.push(flag);
         urls.push(decode_text(body).trim().to_string());
         rest = &rest[body_start + end_rel + 5..];
@@ -371,23 +389,16 @@ pub fn parse_classes(bytes: &[u8]) -> Result<Vec<XmlClass>, String> {
             from = body_start;
             continue;
         }
-        let Some(end_rel) = scope[body_start..].find("</ty>") else { break };
+        let Some(end_rel) = scope[body_start..].find("</ty>") else {
+            break;
+        };
         let head = &scope[start..body_start];
-        let attr = |name: &str| -> String {
-            let pat = format!("{}=\"", name);
-            head.find(&pat)
-                .map(|q| {
-                    let r = &head[q + pat.len()..];
-                    r.find('"').map(|e| r[..e].to_string()).unwrap_or_default()
-                })
-                .unwrap_or_default()
-        };
-        let id = attr("id");
-        // pid 可能写成 pid= 也可能不写；不写就是顶层分类
-        let pid = {
-            let v = attr("pid");
-            if v.is_empty() { attr("type_pid") } else { v }
-        };
+        let id = attribute(head, "id").unwrap_or_default().to_owned();
+        let pid = attribute(head, "pid")
+            .filter(|s| !s.is_empty())
+            .or_else(|| attribute(head, "type_pid"))
+            .unwrap_or_default()
+            .to_owned();
         let name = decode_text(&scope[body_start..body_start + end_rel])
             .trim()
             .to_string();

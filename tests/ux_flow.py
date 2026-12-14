@@ -168,6 +168,146 @@ class Flows(unittest.TestCase):
         touch('touchEnd')
         self.assertAlmostEqual(self.js('PL.video.currentTime'),250,delta=10)
 
+    def test_audit_cover_dedup_and_retry(self):
+        self.js("window.route={cover:async()=>{throw Error('offline')}}")
+        self.assertEqual(self.js("Promise.all([coverSrc('retry'),coverSrc('retry')])"),['',''])
+        self.assertEqual(self.js("calls.filter(([c])=>c==='cover').length"),1)
+        self.js("route.cover=async()=> 'data:image/png;base64,ok'")
+        self.assertTrue(self.js("coverSrc('retry')"))
+
+    def test_audit_empty_source_clears_categories(self):
+        self.js("""STATE.sources.push({...item,name:'empty',enabled:true});
+          window.route={classes:({sourceName})=>sourceName==='empty'?[]:[{type_id:7,type_name:'动作'}]}""")
+        self.nav('cat')
+        self.p.wait_for_selector('#cat-body .card:not(.skeleton)')
+        self.p.select_option('#cat-src','empty')
+        self.assertFalse(self.p.locator('#cat-list button').count())
+        self.assertEqual(self.p.inner_text('#cat-sub'),'')
+        self.assertEqual(self.js("calls.find(([cmd])=>cmd==='browse')[1].typeId"),'7')
+
+    def test_audit_pager_rejects_invalid_number(self):
+        self.nav('cat')
+        self.p.fill('#pg-input','1.8')
+        self.click('#pg-go')
+        self.assertEqual(self.js("calls.filter(([cmd])=>cmd==='browse').length"),1)
+
+    def test_audit_search_ime_and_clearing(self):
+        self.nav('search')
+        self.p.fill('#kw','拼音')
+        self.js("$('#kw').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}))")
+        self.assertFalse(self.js("calls.some(([c])=>c==='search')"))
+        self.p.fill('#kw','AAA')
+        self.p.press('#kw','Enter')
+        self.p.fill('#kw','')
+        self.p.wait_for_timeout(750)
+        self.assertFalse(self.p.inner_text('#result'))
+
+    def test_audit_detail_updates_resume_and_history(self):
+        self.play()
+        self.click('#episodes button:first-child')
+        self.js("PL.video.dispatchEvent(new Event('playing')); PL.video.currentTime=240")
+        self.click('#p-back')
+        self.js("library.ready()")
+        self.assertIn('第1集',self.p.inner_text('#play-btn'))
+        self.nav('history')
+        self.assertIn('24%',self.p.inner_text('#recs'))
+        self.assertEqual(self.p.locator('#recs .info').count(),1)
+
+    def test_audit_remove_unavailable_favorite(self):
+        self.js('window.route={detail:()=>null}')
+        self.nav('fav')
+        self.click('.card')
+        self.click('#fav-btn')
+        self.click('#detail-back')
+        self.assertEqual(self.p.locator('.card').count(),0)
+        self.assertEqual(self.js('state.history.length'),1)
+
+    def test_audit_zero_volume_and_shortcuts(self):
+        self.play()
+        self.js("PL.video.volume=.42;PL.video.volume=0; PL.video.muted=true; $('#pl-mute').click()")
+        self.assertTrue(self.js("!PL.video.muted && PL.video.volume>0"))
+        self.p.keyboard.press('Control+m')
+        self.assertFalse(self.js("PL.video.muted"))
+        self.p.keyboard.press('m')
+        self.assertTrue(self.js('PL.video.muted'))
+
+    def test_audit_loop_does_not_leak_to_next_movie(self):
+        self.play()
+        self.js('PL.video.loop=true; episodeControls.refresh()')
+        self.click('#p-back')
+        self.nav('home')
+        self.play()
+        self.assertFalse(self.js('PL.video.loop'))
+        self.assertEqual(self.p.get_attribute('#pl-auto','aria-pressed'),'true')
+
+    def test_audit_seek_during_cache_start(self):
+        self.js("""() => {
+          window.route={seg_begin:()=>new Promise(r=>window.finishSeg=r),seg_end:()=>true,
+            seg_prioritize:()=>true,seg_progress:()=>[0,3,0,0,false,0],seg_ranges:()=>[]};
+          window.t=new SegTrack(PL.video,0);
+          t.attach({live:false,fragments:[0,1,2].map(i=>({sn:i,type:'main',
+            url:'https://media.invalid/'+i,duration:3,start:i*3}))},0);
+          for(const x of [3,7]) { PL.video.currentTime=x; PL.video.dispatchEvent(new Event('seeking')); }
+          finishSeg('delayed');
+          return t.current.ready;
+        }""")
+        self.assertEqual(self.js("calls.filter(([c])=>c==='seg_prioritize').map(x=>x[1].sn)"),[2])
+        self.js('t.stop()')
+
+    def test_audit_settings_failure_rolls_back(self):
+        self.js("window.route={set_settings:()=>Promise.reject('写入失败')}")
+        self.nav('settings')
+        self.assertTrue(self.p.is_checked('#hist'))
+        self.click('#hist')
+        self.p.wait_for_function("$('#toast').textContent.includes('未保存')")
+        self.assertTrue(self.p.is_checked('#hist'))
+        self.assertTrue(self.js('STATE.settings.history'))
+
+    def test_audit_double_delete_does_not_delete_neighbor(self):
+        self.js("""state.sources.push({...state.sources[0],name:'second'});
+            window.route={set_sources:({sources})=>new Promise(r=>window.doneSave=()=>{state.sources=sources;r()})}""")
+        self.nav('settings')
+        self.p.wait_for_selector('[data-rm="0"]')
+        self.js("""() => {const btn=$('[data-rm="0"]');btn.click();btn.click()}""")
+        self.assertEqual(self.js("calls.filter(([c])=>c==='set_sources').length"),1)
+        self.js("doneSave()")
+        self.assertEqual(self.js('state.sources.map(s=>s.name)'),['second'])
+
+    def test_audit_parse_count_after_last_delete(self):
+        self.js("state.parses=[{name:'test',template:'https://test.invalid/?url={url}',enabled:false}]")
+        self.nav('settings')
+        self.click('[data-prm="0"]')
+        self.assertEqual(self.p.inner_text('#parse-total'),'0 个')
+
+    def test_audit_cache_action_after_navigation(self):
+        self.js('window.route={imgcache_clear:()=>new Promise(r=>window.doneClear=r)}')
+        self.nav('settings')
+        self.click('#clr-img')
+        self.nav('search')
+        self.js('doneClear()')
+        self.p.wait_for_timeout(80)
+        self.assertTrue(self.p.is_visible('#kw'))
+
+    def test_audit_slow_save_then_reopen_settings(self):
+        self.js("""window.route={set_settings:({s})=>new Promise(r=>window.releasePrefs=()=>{state.settings=s;r()})}""")
+        self.nav('settings')
+        self.p.fill('#auto-delay','13')
+        self.p.press('#auto-delay','Tab')
+        self.nav('search')
+        self.nav('settings')
+        self.js('releasePrefs()')
+        self.assertEqual(self.p.input_value('#auto-delay'),'13')
+
+    def test_audit_separate_parser_deletions(self):
+        self.js("""state.parses=['one','two'].map(name=>({name,enabled:true,template:'https://demo.invalid/?url={url}'}));
+            window.route={set_parses:({parses})=>new Promise(r=>window.releaseParse=()=>{state.parses=parses;r()})}""")
+        self.nav('settings')
+        self.p.wait_for_selector('[data-prm="0"]')
+        self.js("""() => {const btn=$('[data-prm="0"]');btn.click();btn.click()}""")
+        self.assertEqual(self.js("calls.filter(([c])=>c==='set_parses').length"),1)
+        self.js('releaseParse()')
+        self.assertEqual(self.js('state.parses.map(p=>p.name)'),['two'])
+
     def finish(self):
         self.js("""() => {
             const v=PL.video; v.dispatchEvent(new Event('playing')); v.currentTime=v.duration;
@@ -362,6 +502,39 @@ class Flows(unittest.TestCase):
           }
         }""")
 
+    def test_network_error_reports_input_not_signed_url(self):
+        self.use_parser()
+        self.play()
+        self.js("""loads[0].fail();loads[1].handlers.error(null,{type:'network',fatal:true,
+            details:'keyLoadError',response:{code:503,url:'https://demo.invalid/?sig=PRIVATE'}})""")
+        message = self.p.inner_text('#stage-text')
+        self.assertIn('解密密钥',message)
+        self.assertIn('503',message)
+        self.assertNotIn('PRIVATE',message)
+        self.assertIn('视频初始化',self.js("hlsNetworkReason({frag:{sn:'initSegment'}})"))
+        self.assertIn('序号 77',self.js("hlsNetworkReason({frag:{sn:77}})"))
+        self.assertIn('清单超时',self.js("hlsNetworkReason({details:'manifestLoadTimeOut'})"))
+
+    def test_recovery_limited_to_current_playlist_and_drops_late_key(self):
+        self.use_parser()
+        self.play()
+        self.js("""() => {
+          window.route={seg_begin:()=> 's',seg_end:()=>true,seg_progress:()=>[1,1,50,0,true,0],
+            seg_ranges:()=>[[0,1]],seg_support:()=>new Promise(r=>window.finishKey=r)};
+          window.track=new SegTrack(PL.video,0);
+          const url='https://media.invalid/1.key';
+          const frag={sn:32,type:'main',level:0,start:0,duration:2,url:'https://media.invalid/1.ts',
+            decryptdata:{method:'AES-128',uri:url}};
+          track.attach({fragments:[frag]},0);
+          window.ctx={type:'key',url,frag};
+          window.waitKey=track.recover(ctx);
+        }""")
+        self.p.wait_for_function('!!window.finishKey')
+        self.assertIsNone(self.js("track.recover(ctx)"))
+        self.assertIsNone(self.js("track.recover({...ctx,url:'https://media.invalid/unlisted.key'})"))
+        self.assertEqual(self.js("calls.filter(([k])=>k==='seg_support').length"),1)
+        self.assertIsNone(self.js("() => {track.stop(); finishKey(Array(16).fill(42)); return waitKey}"))
+
     def test_seg_identity_and_encrypted_sequence(self):
         self.use_parser()
         self.play()
@@ -465,6 +638,53 @@ class Flows(unittest.TestCase):
         self.js("loads[0].parsed(); PL.video.dispatchEvent(new Event('playing'))")
         self.p.clock.fast_forward(30000)
         self.assertTrue(self.js("loads.length===1 && loads[0].url===resolveSample().url"))
+
+    def test_playing_then_fragments_do_not_restart_timeout(self):
+        self.use_parser()
+        self.click(".card")
+        self.p.clock.install()
+        self.click("#play-btn")
+        self.js("loads[0].parsed(); PL.video.dispatchEvent(new Event('playing'))")
+        self.js("loads[0].frag(); loads[0].handlers.fragbuffered()")
+        self.p.clock.fast_forward(5100)
+        self.assertTrue(self.js("loads.length===1 && playback.started && !loads[0].destroyed"))
+        self.js("PL.video.dispatchEvent(new Event('waiting')); PL.video.dispatchEvent(new Event('canplay'))")
+        self.p.clock.fast_forward(3600000)
+        self.assertTrue(self.js("loads.length===1 && playback.started && !loads[0].destroyed"))
+
+    def test_playing_then_bytes_past_deadline_and_pause(self):
+        self.use_parser()
+        self.click(".card")
+        self.p.clock.install()
+        self.click("#play-btn")
+        self.js("loads[0].parsed(); PL.video.dispatchEvent(new Event('playing'))")
+        for _ in range(9):
+            self.js("playback.track.onProgress()")
+            self.p.clock.fast_forward(4000)
+            self.assertTrue(self.js("loads.length===1 && !loads[0].destroyed"))
+        self.js("PL.video.dispatchEvent(new Event('pause')); playback.track.onProgress()")
+        self.p.clock.fast_forward(60000)
+        self.assertTrue(self.js("loads.length===1 && playback.started"))
+        self.js("PL.video.currentTime=612; loads[0].fail(); loads[1].parsed()")
+        self.assertEqual(self.js('PL.video.currentTime'),612)
+        self.assertIn('原线路', self.p.inner_text('#p-route'))
+        self.assertIn('网络', self.p.get_attribute('#p-route','title'))
+
+    def test_original_timeout_and_stale_parser_callbacks(self):
+        self.use_parser()
+        self.click(".card")
+        self.p.clock.install()
+        self.click("#play-btn")
+        self.js("window.oldProgress=playback.track.onProgress")
+        self.p.clock.fast_forward(5500)
+        self.assertEqual(self.js("loads.length"),2)
+        self.assertIn('进展', self.p.get_attribute('#p-route','title'))
+        self.js("oldProgress(); loads[0].frag(); loads[0].fail()")
+        self.p.clock.fast_forward(34000)
+        self.assertTrue(self.js("loads.length===2 && !loads[1].destroyed"))
+        self.p.clock.fast_forward(1500)
+        self.assertIn('超时',self.p.inner_text('#stage-text'))
+        self.assertTrue(self.js("loads.length===2 && loads[1].destroyed"))
 
     def test_parser_progress_still_bounded_by_total_wait(self):
         self.use_parser()
@@ -656,6 +876,19 @@ class Flows(unittest.TestCase):
         self.assertTrue(self.p.is_visible("#player"))
         self.assertFalse(self.p.locator("#stage.webfs").count())
 
+    def test_audit_import_locks_until_new_lists_are_loaded(self):
+        self.nav("settings")
+        self.p.wait_for_selector("#imp-tvbox")
+        self.js("""window.route={get_state:()=>new Promise(r=>window.finishImport=()=>r(structuredClone(state)))}""")
+        with self.p.expect_file_chooser() as fc:
+            self.click("#imp-tvbox")
+        fc.value.set_files({"name":"test.json","mimeType":"application/json","buffer":b"{}"})
+        self.p.wait_for_function("!!window.finishImport")
+        self.assertTrue(self.js("['#srcs','#parses'].every(id=>$(id).closest('.setting-group').inert)"))
+        self.js("finishImport()")
+        self.p.wait_for_function("document.querySelectorAll('#srcs .src-item').length===2")
+        self.assertFalse(self.js("$('#srcs').closest('.setting-group').inert"))
+
     def test_import_refreshes_categories(self):
         self.nav("settings")
         with self.p.expect_file_chooser() as fc:
@@ -753,15 +986,51 @@ class Flows(unittest.TestCase):
             self.click("[data-edit='0']")
             self.assertEqual(self.p.input_value(picker),fmt)
 
-    def test_xigua_preset_is_xml_and_does_not_save_until_confirmed(self):
+    def test_mixed_sources_share_host_and_keep_formats(self):
+        self.nav("settings")
+        for fmt in ('json','xml'):
+            self.click('#add-src')
+            self.p.fill('dialog [name=api]','https://dual.invalid/api.php/provide/vod')
+            self.p.select_option('dialog [name=format]',fmt)
+            self.click('dialog [type=submit]')
+            self.p.wait_for_selector('dialog',state='detached')
+        self.assertEqual(self.js("state.sources.slice(1).map(s=>[s.name,s.format])"),
+                         [['dual.invalid','json'],['dual.invalid-xml','xml']])
+
+    def test_manual_source_starts_blank_and_still_accepts_xml(self):
         self.nav("settings")
         self.click("#add-src")
-        self.assertIn("西瓜",self.p.inner_text("dialog"))
-        self.click("#preset-xigua")
-        self.assertEqual(self.p.input_value("dialog select[name=format]"),"xml")
-        self.assertTrue(self.p.input_value("dialog [name=api]").endswith("/from/xiguam3u8/at/xml/"))
+        self.assertEqual(self.p.locator("#preset-xigua").count(),0)
+        for field in ("name","api","group","label"):
+            self.assertEqual(self.p.input_value(f"dialog [name={field}]"),"")
+        self.assertEqual(self.p.input_value("dialog select[name=format]"),"auto")
+        self.p.fill("dialog [name=api]","https://demo.invalid/vod/at/xml/")
+        self.assertIn("XML",self.p.inner_text("#format-tip"))
+        self.p.select_option("dialog [name=format]","xml")
         self.p.keyboard.press("Escape")
         self.assertEqual(self.p.locator("#srcs .src-item").count(),1)
+
+    def test_empty_catalog_never_requests_resources(self):
+        self.js("state.sources=STATE.sources=[];state.history=STATE.history=[];calls.length=0")
+        for tab in ("home","cat","search"):
+            self.nav(tab)
+            self.assertIn("尚未添加视频源",self.p.inner_text("#view"))
+            self.assertEqual(self.p.locator(".card").count(),0)
+        self.click("#diag-set")
+        self.assertEqual(self.p.inner_text("#src-total"),"0 个")
+        self.assertIn("暂无视频源",self.p.inner_text("#srcs"))
+        self.assertFalse(self.js("calls.some(([cmd])=>['home','search','classes','browse','cover','bench','source_health'].includes(cmd))"))
+
+    def test_parser_and_test_url_have_no_default_address(self):
+        self.js("""state.parses=[{name:'local',template:'https://example.invalid/?url={url}',enabled:false}];
+            window.defaults=[]; window.prompt=(message,initial='')=>{
+              defaults.push(initial);return defaults.length===1?'local':null;
+            }; void 0""")
+        self.nav('settings')
+        self.click('#add-parse')
+        self.click('[data-ptest="0"]')
+        self.assertEqual(self.js("defaults.slice(1)"),["",""])
+        self.assertFalse(self.js("calls.some(([cmd])=>cmd==='test_parse')"))
 
     def test_source_form_cancel_and_failed_save(self):
         self.nav("settings")

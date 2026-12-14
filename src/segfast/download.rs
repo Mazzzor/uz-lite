@@ -1,7 +1,7 @@
 //! 单调度器拥有待下载集合；投递即出队，同一片不重复派发。
 //! 拖动不等旧批次结束。取消会话直接丢弃所有网络 future（含退避计时器）。
 use super::session::Media;
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{stream::FuturesUnordered, StreamExt};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{
     sync::watch,
@@ -76,12 +76,23 @@ enum Failure {
     Unsupported,
 }
 
-async fn request(media: &Media, url: &str) -> Result<Vec<u8>, Failure> {
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Part(&'a Media, usize),
+    Key,
+    Init,
+}
+
+async fn request(media: &Media, url: &str, index: usize) -> Result<Vec<u8>, Failure> {
+    get(url, Input::Part(media, index)).await
+}
+
+async fn get(url: &str, input: Input<'_>) -> Result<Vec<u8>, Failure> {
     // 分片同样跟随系统代理，首选通道失败换另一条（代理/直连各有利弊，
     // 见 src/net.rs 顶部的实测表）。
     let mut last = Failure::Network;
     for ch in crate::net::channels_for(url) {
-        match request_once(&ch.client, url, media).await {
+        match request_once(&ch.client, url, input).await {
             Ok(data) => {
                 crate::net::note_channel(url, ch.proxied);
                 return Ok(data);
@@ -92,7 +103,16 @@ async fn request(media: &Media, url: &str) -> Result<Vec<u8>, Failure> {
     Err(last)
 }
 
-async fn request_once(cli: &reqwest::Client, url: &str, media: &Media) -> Result<Vec<u8>, Failure> {
+async fn request_once(
+    cli: &reqwest::Client,
+    url: &str,
+    input: Input<'_>,
+) -> Result<Vec<u8>, Failure> {
+    let limit = match input {
+        Input::Part(..) => MAX_PART,
+        Input::Key => 16,
+        Input::Init => 2 * 1024 * 1024,
+    };
     let mut res = cli
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -105,7 +125,7 @@ async fn request_once(cli: &reqwest::Client, url: &str, media: &Media) -> Result
         400..=499 => return Err(Failure::Unsupported),
         _ => return Err(Failure::Network),
     }
-    if res.content_length().is_some_and(|n| n > MAX_PART as u64)
+    if res.content_length().is_some_and(|n| n > limit as u64)
         || res
             .headers()
             .get("content-type")
@@ -116,18 +136,62 @@ async fn request_once(cli: &reqwest::Client, url: &str, media: &Media) -> Result
     }
     let mut data = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(|_| Failure::Network)? {
-        if chunk.len() > MAX_PART - data.len() {
+        if chunk.len() > limit - data.len() {
             return Err(Failure::Unsupported);
         }
         data.extend_from_slice(&chunk);
         // 收到字节即计入进度：前端用它判断「还在下载」并给起播看门狗续命。
         // 只按整片完成计数会让慢速大分片在下载途中被误判为卡死。
-        media.update(|p| p.bytes += chunk.len() as u64);
+        if let Input::Part(media, index) = input {
+            if chunk.is_empty() {
+                continue;
+            }
+            media.update(|p| {
+                p.bytes += chunk.len() as u64;
+                p.last_rx.insert(index, Instant::now());
+            });
+        }
+    }
+    if matches!(input, Input::Key) && data.len() != 16 {
+        return Err(Failure::Unsupported);
     }
     if data.is_empty() {
         Err(Failure::Network)
     } else {
         Ok(data)
+    }
+}
+
+// 辅助输入只交还当前播放器，绝不写入分片容器，也不计入预载进度。
+pub(super) async fn support(url: &str, key: bool) -> Option<Vec<u8>> {
+    let input = if key { Input::Key } else { Input::Init };
+    time::timeout(Duration::from_secs(4), get(url, input))
+        .await
+        .ok()?
+        .ok()
+}
+
+// 仅在预载和浏览器均失败后尝试一次。领取后移除，重复回调不能形成重试循环。
+pub(super) async fn repair(media: &Arc<Media>, index: usize) {
+    let Some(url) = media.update(|p| p.retryable.remove(&index)) else {
+        return;
+    };
+    let result = time::timeout(Duration::from_secs(4), request(media, &url, index)).await;
+    media.update(|p| {
+        p.last_rx.remove(&index);
+    });
+    let Ok(Ok(bytes)) = result else { return };
+    let dest = media.clone();
+    let saved = tokio::task::spawn_blocking(move || dest.store.put(index as u64, &bytes))
+        .await
+        .is_ok_and(|r| matches!(r, Ok(true)));
+    if saved {
+        media.update(|p| {
+            if p.failed.remove(&index) {
+                p.done += 1;
+            }
+        });
+        media.notify();
     }
 }
 
@@ -137,29 +201,39 @@ async fn fetch_bytes(media: &Media, url: &str, index: usize) -> Result<Vec<u8>, 
     let mut demand = media.demand.subscribe();
     let rescue_due = async {
         loop {
-            if *demand.borrow_and_update() == index {
-                tokio::select! {
-                    _ = time::sleep(Duration::from_millis(1400)) => break,
-                    _ = demand.changed() => continue,
+            if *demand.borrow_and_update() != index {
+                if demand.changed().await.is_err() {
+                    return;
                 }
+                continue;
             }
-            if demand.changed().await.is_err() {
-                break;
+            // 仅在目标片连续 1.4 秒无数据时补救，不与正常的低速下载争带宽。
+            let since = Instant::now();
+            let idle = Duration::from_millis(1400);
+            loop {
+                let last = media.last_rx(index).unwrap_or(since).max(since);
+                if last.elapsed() >= idle {
+                    return;
+                }
+                tokio::select! {
+                    _ = time::sleep_until(last + idle) => {}
+                    _ = demand.changed() => break,
+                }
             }
         }
     };
-    let primary = request(media, url);
+    let primary = request(media, url, index);
     tokio::pin!(primary);
     tokio::select! {
         biased;
         result = &mut primary => {
             if result != Err(Failure::Network) { return result; }
             time::sleep(Duration::from_millis(250)).await;
-            request(media, url).await
+            request(media, url, index).await
         }
         _ = rescue_due => {
             let Ok(_permit) = media.rescue.try_acquire() else { return primary.await; };
-            let backup = request(media, url);
+            let backup = request(media, url, index);
             tokio::pin!(backup);
             tokio::select! {
                 a = &mut primary => match a { Ok(_) => a, Err(_) => backup.await },
@@ -239,6 +313,7 @@ pub(super) async fn run(
             },
             Some((i,result))=running.next(), if !running.is_empty()=>{
                 first=false;
+                media.update(|p| p.last_rx.remove(&i));
                 match result {
                     // 字节数已在收包时累加，这里只记完成片数，避免重复计数。
                     Ok(_)=>{
@@ -246,7 +321,12 @@ pub(super) async fn run(
                     },
                     Err(failure)=>{
                         errors+=1;
-                        media.update(|p|{p.failed.insert(i);});
+                        media.update(|p|{
+                            p.failed.insert(i);
+                            if failure == Failure::Network {
+                                p.retryable.insert(i, urls[i].clone());
+                            }
+                        });
                         match failure {
                             Failure::Disk=>break,
                             Failure::Throttled=>{

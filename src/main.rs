@@ -155,7 +155,7 @@ fn source_health() -> Vec<health::SourceHealth> {
 /// 已被判定为「不支持 wd 搜索」的源名（忽略关键词返回全量）
 #[tauri::command]
 fn search_unsupported() -> Vec<String> {
-    vod::search_unsupported()
+    vod::search_unsupported(&store::enabled_sources(None))
 }
 
 /// 网络分流策略快照：设置页展示哪个域名走哪条通道，便于排查"某类内容加载不出来"
@@ -354,12 +354,6 @@ fn main() {
 
     tauri::Builder::default()
         .setup(|app| {
-            // 自测模式：UZLITE_DEMO=1 时注入 JS 标记，前端自动采集西瓜源（无需人工点击）
-            if std::env::var("UZLITE_DEMO").is_ok() {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.eval("window.__UZLITE_DEMO__=true;");
-                }
-            }
             // 诊断模式：UZLITE_DIAG=1 时把 WebView 内真实状态回传到本地镜像日志
             if std::env::var("UZLITE_DIAG").is_ok() {
                 if let Some(w) = app.get_webview_window("main") {
@@ -436,6 +430,7 @@ fn main() {
             test_parse,
             resolve_play_url,
             uzlite::segfast::session::seg_get,
+            uzlite::segfast::session::seg_support,
             uzlite::segfast::session::seg_begin,
             uzlite::segfast::session::seg_end,
             uzlite::segfast::session::seg_progress,

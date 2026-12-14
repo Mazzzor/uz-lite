@@ -159,6 +159,9 @@ main{flex:1;padding:24px;max-width:1600px;width:100%;margin:0 auto}
 .player-bar button:disabled{opacity:.4;cursor:not-allowed;border-color:#2a3543}
 .player-bar #p-title{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;font-size:14px}
+#p-route{flex:none;font-size:12px;white-space:nowrap;color:#a5b8cf}
+#p-route.fallback{color:#f2c580}
+#p-line{max-width:22vw}
 .speed{display:flex;gap:3px}
 .speed button{padding:7px 10px}
 .speed button.active{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -401,6 +404,5 @@ main{flex:1;padding:24px;max-width:1600px;width:100%;margin:0 auto}
 .source-editor button[type=submit]{background:var(--accent);color:var(--bg);font-weight:600}
 
 .source-editor select{padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);width:100%}
-.source-editor #preset-xigua{color:var(--accent);margin-bottom:4px}
 .source-format{border:1px solid var(--line);padding:2px 7px;border-radius:6px;color:#acd4ff;font-size:12px}
 .src-item .lat{width:auto;min-width:70px;max-width:32%;overflow-wrap:anywhere;font-size:12px}

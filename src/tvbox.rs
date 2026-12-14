@@ -15,7 +15,7 @@
 //! | `type`     | —       | 接受 1（JSON 采集）和 0（XML 采集），其它跳过 |
 //! | `ext`      | —       | 保留原值，导出时原样带回 |
 //!
-//! 导入时**不覆盖已有源**（按 api 去重），避免用户手工改的配置被冲掉。
+//! 导入时**不覆盖已有源**（按地址和格式去重），避免用户手工改的配置被冲掉。
 
 use crate::model::{
     AppState, ImportReport, ParseApi, Source, SourceFormat, TvBoxConfig, TvBoxParse, TvBoxSite,
@@ -42,8 +42,9 @@ fn usable(s: &TvBoxSite) -> Result<(), String> {
             kind
         ));
     }
-    let low = s.api.to_lowercase();
-    if !(low.starts_with("http://") || low.starts_with("https://")) {
+    if !url::Url::parse(s.api.trim())
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+    {
         return Err("api 不是 http(s) 地址".into());
     }
     Ok(())
@@ -55,15 +56,45 @@ pub fn parse_tvbox(text: &str) -> Result<TvBoxConfig, String> {
     serde_json::from_str::<TvBoxConfig>(t).map_err(|e| format!("JSON 解析失败: {}", e))
 }
 
+// 同一个采集地址可以通过 at 参数分别返回 JSON 和 XML。
+// 无格式提示的旧版自动源仍按默认 JSON 接口去重。
+fn site_key(api: &str, format: SourceFormat) -> (String, SourceFormat) {
+    let effective = match format {
+        SourceFormat::Auto if SourceFormat::hint(api) == SourceFormat::Xml => SourceFormat::Xml,
+        SourceFormat::Auto => SourceFormat::Json,
+        explicit => explicit,
+    };
+    (normalize_api(api), effective)
+}
+
+fn site_format(s: &TvBoxSite) -> SourceFormat {
+    // 旧版导出的 XML 路径也可能标成 type=1。
+    match s
+        .ext
+        .as_ref()
+        .and_then(|e| e.get("uz_format"))
+        .and_then(|v| v.as_str())
+    {
+        Some("auto") => SourceFormat::Auto,
+        Some("xml") => SourceFormat::Xml,
+        Some("json") => SourceFormat::Json,
+        _ if s.kind == Some(0) || SourceFormat::hint(&s.api) == SourceFormat::Xml => {
+            SourceFormat::Xml
+        }
+        _ if s.kind.is_none() => SourceFormat::Auto,
+        _ => SourceFormat::Json,
+    }
+}
+
 /// 把 TVBox 配置合并进当前状态，返回导入报告
 pub fn import_into(state: &mut AppState, cfg: &TvBoxConfig) -> ImportReport {
     let mut rep = ImportReport::default();
 
-    // 已有 api 集合：同一地址不重复添加
-    let mut seen: std::collections::HashSet<String> = state
+    // 已有 api 集合：相同地址、相同格式不重复添加
+    let mut seen: std::collections::HashSet<_> = state
         .sources
         .iter()
-        .map(|s| normalize_api(&s.api))
+        .map(|s| site_key(&s.api, s.format))
         .collect();
     let mut seen_names: std::collections::HashSet<String> =
         state.sources.iter().map(|s| s.name.clone()).collect();
@@ -71,20 +102,22 @@ pub fn import_into(state: &mut AppState, cfg: &TvBoxConfig) -> ImportReport {
     for s in &cfg.sites {
         match usable(s) {
             Ok(()) => {
-                let api_key = normalize_api(&s.api);
+                let format = site_format(s);
+                let api_key = site_key(&s.api, format);
                 if seen.contains(&api_key) {
                     rep.skipped += 1;
                     continue;
                 }
                 // name 冲突时加后缀，保证唯一
-                let mut name = if s.key.trim().is_empty() {
-                    host_of(&s.api)
+                let base = if s.key.trim().is_empty() {
+                    host_of(s.api.trim())
                 } else {
-                    s.key.trim().to_string()
+                    s.key.trim().replace('|', "_")
                 };
+                let mut name = base.clone();
                 let mut n = 2;
                 while seen_names.contains(&name) {
-                    name = format!("{}_{}", s.key.trim(), n);
+                    name = format!("{base}_{n}");
                     n += 1;
                 }
                 seen.insert(api_key);
@@ -93,28 +126,22 @@ pub fn import_into(state: &mut AppState, cfg: &TvBoxConfig) -> ImportReport {
                 state.sources.push(Source {
                     name: name.clone(),
                     api: s.api.trim().to_string(),
-                    // Older UZ Lite exports marked every site as type=1, even /at/xml/.
-                    format: match s
+                    format,
+                    enabled: s
                         .ext
                         .as_ref()
-                        .and_then(|e| e.get("uz_format"))
-                        .and_then(|v| v.as_str())
-                    {
-                        Some("auto") => SourceFormat::Auto,
-                        Some("xml") => SourceFormat::Xml,
-                        Some("json") => SourceFormat::Json,
-                        _ if s.kind == Some(0)
-                            || SourceFormat::hint(&s.api) == SourceFormat::Xml =>
-                        {
-                            SourceFormat::Xml
-                        }
-                        _ if s.kind.is_none() => SourceFormat::Auto,
-                        _ => SourceFormat::Json,
-                    },
-                    enabled: true,
+                        .and_then(|e| e.get("enabled"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
                     label: s.name.trim().to_string(),
-                    group: "导入".into(),
-                    weight: 0,
+                    group: s
+                        .ext
+                        .as_ref()
+                        .and_then(|e| e.get("group"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("导入")
+                        .to_owned(),
+                    weight: state.sources.len() as i32,
                 });
                 rep.added += 1;
             }
@@ -136,12 +163,23 @@ pub fn import_into(state: &mut AppState, cfg: &TvBoxConfig) -> ImportReport {
             continue;
         }
         // TVBox 的 parse url 通常不带 {url} 占位，直接拼在后面
-        let tpl = if p.url.contains("{url}") {
-            p.url.trim().to_string()
-        } else if p.url.ends_with('=') {
-            format!("{}{{url}}", p.url.trim())
+        let raw = p.url.trim();
+        let tpl = if raw.contains("{url}") {
+            raw.to_owned()
         } else {
-            format!("{}?url={{url}}", p.url.trim())
+            let (base, fragment) = raw
+                .split_once('#')
+                .map_or((raw, ""), |(b, _)| (b, &raw[b.len()..]));
+            let suffix = if base.ends_with('=') {
+                ""
+            } else if base.ends_with(['?', '&']) {
+                "url="
+            } else if base.contains('?') {
+                "&url="
+            } else {
+                "?url="
+            };
+            format!("{base}{suffix}{{url}}{fragment}")
         };
         if seen_tpl.contains(&tpl) {
             continue;
@@ -160,8 +198,11 @@ pub fn import_into(state: &mut AppState, cfg: &TvBoxConfig) -> ImportReport {
         rep.parses_added += 1;
     }
 
-    if rep.added > 0 || rep.parses_added > 0 {
-        resort(state);
+    // 追加导入，不按新条目的默认权重打乱已有播放源。
+    if rep.added > 0 {
+        for (i, s) in state.sources.iter_mut().enumerate() {
+            s.weight = i as i32;
+        }
     }
     rep
 }
@@ -204,8 +245,13 @@ pub fn export_tvbox(state: &AppState) -> String {
         .map(|p| TvBoxParse {
             name: p.name.clone(),
             kind: 1,
-            // 导出时把 {url} 去掉，还原成 TVBox 习惯的 "…?url=" 前缀形式
-            url: p.template.replace("{url}", ""),
+            // 只有标准前缀可以安全省略占位符，后面还有参数时必须保留原模板。
+            url: p
+                .template
+                .strip_suffix("{url}")
+                .filter(|s| s.ends_with('='))
+                .unwrap_or(&p.template)
+                .to_owned(),
             extra: Default::default(),
         })
         .collect();
@@ -220,7 +266,13 @@ pub fn export_tvbox(state: &AppState) -> String {
 
 /// 统一 api 形式再比较（去尾部斜杠、转小写 host）
 fn normalize_api(api: &str) -> String {
-    api.trim().trim_end_matches('/').to_lowercase()
+    let Ok(mut url) = url::Url::parse(api.trim()) else {
+        return api.trim().to_owned();
+    };
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 fn host_of(api: &str) -> String {
@@ -231,11 +283,6 @@ fn host_of(api: &str) -> String {
         .next()
         .unwrap_or("源")
         .to_string()
-}
-
-/// 按 weight 再按名称排序（稳定：weight 相同保持插入顺序）
-fn resort(state: &mut AppState) {
-    state.sources.sort_by(|a, b| a.weight.cmp(&b.weight));
 }
 
 #[cfg(test)]
@@ -265,11 +312,53 @@ mod tests {
     }"#;
 
     #[test]
+    fn audit_import_preserves_order_case_and_disabled_groups() {
+        let mut s = AppState::default();
+        s.sources.clear();
+        let config = parse_tvbox(r#"{"sites":[
+            {"key":"one","api":"https://Example.invalid/A?key=Ab","ext":{"uz_format":"json","group":"电影","enabled":false}},
+            {"key":"two","api":"https://example.invalid/A?key=ab"}]}"#).unwrap();
+        assert_eq!(import_into(&mut s, &config).added, 2);
+        assert!(!s.sources[0].enabled);
+        assert_eq!(s.sources[0].group, "电影");
+        s.sources[1].weight = 1;
+        let more = parse_tvbox(r#"{"sites":[{"key":"three","api":"https://example.invalid/B"}]}"#)
+            .unwrap();
+        import_into(&mut s, &more);
+        assert_eq!(s.sources[1].name, "two");
+        assert_eq!(s.sources[2].weight, 2);
+        let back = parse_tvbox(&export_tvbox(&s)).unwrap();
+        let mut restored = AppState::default();
+        restored.sources.clear();
+        import_into(&mut restored, &back);
+        assert_eq!(restored.sources[0].group, "电影");
+        assert!(!restored.sources[0].enabled);
+    }
+
+    #[test]
+    fn audit_parse_query_and_placeholder_roundtrip() {
+        let cfg = parse_tvbox(
+            r#"{"sites":[],"parses":[
+            {"name":"A","type":1,"url":"https://example.invalid/parse?key=Ab"},
+            {"name":"B","type":1,"url":"https://example.invalid/?u={url}&mode=1"}]}"#,
+        )
+        .unwrap();
+        let mut state = AppState::default();
+        import_into(&mut state, &cfg);
+        assert_eq!(
+            state.parses[0].template,
+            "https://example.invalid/parse?key=Ab&url={url}"
+        );
+        let mut restored = AppState::default();
+        import_into(&mut restored, &parse_tvbox(&export_tvbox(&state)).unwrap());
+        assert_eq!(restored.parses[1].template, state.parses[1].template);
+        assert!(!restored.parses[1].enabled);
+    }
+
+    #[test]
     fn imports_only_standard_sites() {
         let cfg = parse_tvbox(SAMPLE).unwrap();
-        // 用空源起步，避免默认源里的 360/hhzy 把导入项按 api 去重掉
         let mut st = AppState::default();
-        st.sources.clear();
         let rep = import_into(&mut st, &cfg);
         // 360 / hhzy 可导入；spider(type=3)、bad(空)、360dup(重复) 跳过
         assert_eq!(rep.added, 2, "只应导入 2 个标准源，实际 {:?}", rep);
@@ -349,10 +438,32 @@ mod tests {
     }
 
     #[test]
+    fn mixed_formats_same_api_roundtrip_and_dedup() {
+        let cfg = parse_tvbox(
+            r#"{"sites":[
+            {"key":"dual","api":"https://example.invalid/api.php/provide/vod","type":0},
+            {"key":"dual","api":"https://example.invalid/api.php/provide/vod","type":1}
+        ]}"#,
+        )
+        .unwrap();
+        let mut state = AppState::default();
+        assert_eq!(import_into(&mut state, &cfg).added, 2);
+        assert_ne!(state.sources[0].name, state.sources[1].name);
+        let back = parse_tvbox(&export_tvbox(&state)).unwrap();
+        assert_eq!(import_into(&mut state, &back).added, 0);
+        let mut restored = AppState::default();
+        assert_eq!(import_into(&mut restored, &back).added, 2);
+        assert_eq!(restored.sources[0].format, SourceFormat::Xml);
+        assert_eq!(restored.sources[1].format, SourceFormat::Json);
+    }
+
+    #[test]
     fn import_dedups_against_existing() {
-        // 默认源里已有 360，导入时不应重复添加
         let cfg = parse_tvbox(SAMPLE).unwrap();
         let mut st = AppState::default();
+        for site in &cfg.sites[..2] {
+            st.sources.push(Source::new(&site.key, &site.api));
+        }
         let before = st.sources.len();
         let rep = import_into(&mut st, &cfg);
         // 360 已存在被跳过；hhzy 也已存在被跳过 -> added 应为 0
@@ -385,6 +496,7 @@ mod tests {
     #[test]
     fn export_then_import_roundtrip() {
         let mut st = AppState::default();
+        st.sources.push(Source::new("local", "https://example.invalid/vod"));
         st.sources[0].group = "主力".into();
         let json = export_tvbox(&st);
         let cfg = parse_tvbox(&json).unwrap();

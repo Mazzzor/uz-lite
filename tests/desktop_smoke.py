@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from http.client import BadStatusLine
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -72,7 +73,31 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == '/resolve':
+        if path == '/api.php/provide/vod':
+            # Both formats share the endpoint, category ID, movie ID and episode number.
+            query = parse_qs(urlsplit(self.path).query)
+            fmt = query.get('at',[''])[0]
+            if fmt not in ('json','xml'):
+                self.send_error(400)
+                return
+            url = f'http://127.0.0.1:{self.server.server_port}/clip.webm?fmt={fmt}'
+            total = 1 if query.get('type_id') == ['7'] else 2
+            if fmt == 'xml' and query.get('wd') == ['停搜']:
+                data = '暂不支持搜索'.encode()
+            elif fmt == 'xml':
+                data = (f"<rss><class><ty pid='1' id='7'>XML分类</ty></class>"
+                        f"<list recordcount='{total}' pagecount='1'><video><id>42</id><name>混合XML</name>"
+                        f"<dl><dd flag='missing'/><dd flag='XML'>第1集${url}</dd></dl>"
+                        f"</video></list></rss>").encode()
+            else:
+                item = dict(vod_id=42,vod_name='混合JSON',vod_year=2026,vod_pic=None,
+                            vod_actor=None,vod_douban_score=8.5,vod_play_from='JSON',
+                            vod_play_url=f'第1集${url}')
+                data = json.dumps({'code':'1','total':str(total),'pagecount':'1','list':[item],
+                                   'class':[dict(type_id=7,type_pid=1,type_name='JSON分类')]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','text/plain; charset=utf-8')
+        elif path == '/resolve':
             original = parse_qs(urlsplit(self.path).query)['url'][0]
             self.server.resolutions.append(original)
             url = f'http://127.0.0.1:{self.server.server_port}/parsed/playlist.php?sig=test'
@@ -95,6 +120,8 @@ class Fixture(BaseHTTPRequestHandler):
                     self.send_header('Access-Control-Allow-Origin','*')
                     self.end_headers()
                     return
+                if path == '/parsed/14.m4s' and getattr(self.server, 'delay_tail', False):
+                    time.sleep(.9)
                 data = self.server.hls[name]
                 mime = 'video/mp4'
             self.send_response(200)
@@ -146,7 +173,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def launch(pw, base, test):
+def launch(pw, base, test, *, empty=False):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         port = sock.getsockname()[1]
@@ -172,7 +199,8 @@ def launch(pw, base, test):
                 with opener.open(endpoint+'/json/list',timeout=.4) as r:
                     if any(t['type']=='page' and 'tauri.localhost' in t['url'] for t in json.load(r)):
                         break
-            except OSError:
+            except (OSError, BadStatusLine, json.JSONDecodeError):
+                # WebView 启动时端口可能已打开，但尚未返回完整的目标列表。
                 pass
             time.sleep(.15)
         else:
@@ -193,9 +221,13 @@ def launch(pw, base, test):
         errors = []
         p.on('pageerror',lambda e: errors.append(str(e)))
         try:
-            p.wait_for_selector('#grid .card:not(.skeleton)')
-            assert p.inner_text('#grid .name') == '本地演示'
-            assert p.evaluate("invoke('version')") == '1.8.8'
+            if empty:
+                p.wait_for_selector('#diag-set')
+                assert '尚未添加视频源' in p.inner_text('#view')
+            else:
+                p.wait_for_selector('#grid .card:not(.skeleton)')
+                assert p.inner_text('#grid .name') == '本地演示'
+            assert p.evaluate("invoke('version')") == '1.8.13'
             test(p)
             assert not errors, errors
         except Exception:
@@ -234,6 +266,11 @@ def watch(p):
 
     p.wait_for_function("Math.abs(PL.video.volume-.4)<.03 && PL.video.currentTime>18 && PL.video.currentTime<24")
     print('PASS desktop drag: seek and volume outside slider without selecting player text')
+    p.evaluate("PL.video.volume=0; PL.video.muted=true")
+    p.hover('#stage')
+    p.click('#pl-mute')
+    assert p.evaluate("!PL.video.muted && PL.video.volume>0")
+    print('PASS desktop audio: unmute from zero volume')
     p.select_option('#p-line','1')
     playing(p)
     p.click('#p-fav')
@@ -270,8 +307,9 @@ def reopen(p):
 def xml_source(p, port):
     p.click('nav [data-nav=settings]')
     p.click('#add-src')
-    p.click('#preset-xigua')
-    assert p.input_value('dialog [name=format]') == 'xml'
+    assert p.input_value('dialog [name=api]') == ''
+    p.fill('dialog [name=name]', 'xgzy')
+    p.select_option('dialog [name=format]', 'xml')
     # Misconfigured source: verify the real Rust error is actionable.
     p.fill('dialog [name=api]',f'http://127.0.0.1:{port}/cms')
     p.click('dialog [type=submit]')
@@ -309,12 +347,20 @@ def xml_source(p, port):
 
 
 def parsed_playback(p, server):
+    server.delay_tail = True
     p.click('#continue button')
     playing(p)
     assert p.evaluate("PL.srcURL.includes('/parsed/playlist.php') && THUMB.url===PL.srcURL")
     assert server.manifests == ['/parsed/playlist.php'], server.manifests
     assert len(server.resolutions) == 1 and server.resolutions[0].endswith('?ep=5')
     print('PASS HLS: parser, no CORS, relative segments, resumed decoded video')
+    # Keep playing beyond the 5s startup timer after later segments have arrived.
+    seq = p.evaluate('playSeq')
+    p.wait_for_function("PL.video.currentTime>23.5 && !PL.video.paused", timeout=12000)
+    assert p.evaluate("playSeq===%d && PL.srcURL.includes('/parsed/') && playback.started" % seq)
+    assert server.manifests == ['/parsed/playlist.php'], server.manifests
+    print('PASS parsed HLS stays on the same route after later preloads and 7s of playback')
+    server.delay_tail = False
     server.bad = 'expired'
     p.select_option('#p-line','1')
     p.wait_for_function("PL.srcURL.includes('/original/index.m3u8')")
@@ -376,6 +422,8 @@ def autoplay(p, server, base):
     p.wait_for_selector('#pl-auto[aria-pressed=false]:enabled')
     p.click('#p-back')
     p.evaluate('library.ready()')
+    p.wait_for_function("document.querySelector('#play-btn')?.textContent.includes('第1集')")
+    print('PASS detail resume label follows the latest actual episode')
     print('PASS final episode stops, previous episode plays, opt-out saved')
 
 
@@ -403,6 +451,91 @@ def confirm_opt_out(p):
     print('PASS restart, rewind to earlier episode, zero-delay HLS transition, no duplicate history')
 
 
+def mixed_formats(p, port):
+    endpoint = f'http://127.0.0.1:{port}/api.php/provide/vod'
+    cfg = dict(sites=[dict(key='dual',api=endpoint,type=t) for t in (1,0)])
+    report = p.evaluate("text=>invoke('import_tvbox',{text})",json.dumps(cfg))
+    assert report['added']==2, report
+    p.click('nav [data-nav=settings]')
+    p.wait_for_function("STATE.sources.length===2")
+    assert p.evaluate("STATE.sources.map(s=>s.format)")==['json','xml']
+    p.click('nav [data-nav=home]')
+    p.wait_for_selector('#grid [data-src=dual]')
+    p.wait_for_selector('#grid [data-src=dual_2]')
+    p.click('nav [data-nav=cat]')
+    for name,fmt in [('dual','json'),('dual_2','xml'),('dual','json'),('dual_2','xml')]:
+        p.select_option('#cat-src',name)
+        card = f'#cat-body [data-src="{name}"][data-vid="42"]'
+        p.wait_for_selector(card)
+        assert p.inner_text('#cat-list') == fmt.upper()+'分类'
+        assert p.inner_text(card+' .name') == '混合'+fmt.upper()
+        p.click(card)
+        p.click('#play-btn')
+        p.wait_for_function("PL.video.videoWidth===320 && PL.video.currentTime>0")
+        assert p.evaluate("playback.line")==fmt.upper()
+        assert p.evaluate("PL.srcURL.endsWith('?fmt="+fmt+"')")
+        p.click('#p-back')
+        p.click('#detail-back')
+    print('PASS same endpoint and IDs: JSON / XML / JSON / XML category, detail and actual playback')
+    p.click('nav [data-nav=search]')
+    p.fill('#kw','混合')
+    p.press('#kw','Enter')
+    p.wait_for_function("document.querySelectorAll('#result .card:not(.skeleton)').length===2")
+    p.fill('#kw','停搜')
+    p.press('#kw','Enter')
+    p.wait_for_function("document.querySelector('#result').innerText.includes('暂不支持搜索')")
+    assert p.evaluate("invoke('search_unsupported')")==['dual_2']
+    assert not any(h['tripped'] for h in p.evaluate("invoke('source_health')"))
+    p.click('nav [data-nav=home]')
+    p.wait_for_selector('#grid [data-src=dual_2]')
+    assert len(p.evaluate("invoke('home',{sourceName:'dual_2'})")) == 1
+    print('PASS simultaneous search; XML search disabled does not block its home or JSON')
+
+
+def verify_empty(p):
+    state = p.evaluate("invoke('get_state')")
+    assert all(state[k] == [] for k in ('sources','parses','history','favorites'))
+    export = json.loads(p.evaluate("invoke('export_tvbox')"))
+    assert not export['sites'] and not export['parses']
+    assert not p.locator('.card').count()
+    for tab in ('cat','search'):
+        p.click(f'nav [data-nav={tab}]')
+        assert '尚未添加视频源' in p.inner_text('#view')
+    p.click('#diag-set')
+    assert p.inner_text('#src-total') == '0 个'
+    assert p.inner_text('#parse-total') == '0 个'
+
+
+def clean_start(pw, base, api):
+    def add_remove(p):
+        verify_empty(p)
+        p.click('#add-src')
+        assert not p.locator('#preset-xigua').count()
+        assert not p.input_value('dialog [name=api]')
+        p.fill('dialog [name=api]', api)
+        p.click('dialog [type=submit]')
+        p.wait_for_selector('[data-rm="0"]')
+        p.click('nav [data-nav=home]')
+        assert p.inner_text('#grid .name') == '本地演示'
+        p.click('nav [data-nav=settings]')
+        p.once("dialog",lambda dialog:dialog.accept())
+        p.click('[data-rm="0"]')
+        p.wait_for_function("STATE.sources.length===0")
+    base.mkdir()
+    launch(pw, base, add_remove, empty=True)
+    print('PASS blank first launch, empty export, manual source works and can be removed')
+    launch(pw, base, verify_empty, empty=True)
+    print('PASS last source stays deleted after restart')
+    path = base/'UZLite/state.json'
+    path.write_bytes(b'{broken')
+    def broken(p):
+        p.wait_for_selector('.storage-warning')
+        verify_empty(p)
+    launch(pw, base, broken, empty=True)
+    assert path.read_bytes() == b'{broken'
+    print('PASS damaged settings stay protected without loading any default sources')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='uz-smoke-',ignore_cleanup_errors=True) as temp:
         base = Path(temp)
@@ -418,6 +551,10 @@ def main():
             path.write_text(json.dumps(dict(sources=[source],settings=prefs,history=[older,rec],favorites=[],parses=[])),encoding='utf-8')
             try:
                 with sync_playwright() as pw:
+                    mixed = base/'mixed'
+                    mixed.mkdir()
+                    launch(pw,mixed,lambda p: mixed_formats(p,server.server_port),empty=True)
+                    clean_start(pw,base/'clean',source['api'])
                     launch(pw,base,watch)
                     saved = json.loads(path.read_text(encoding='utf-8'))
                     assert len(saved['history'])==1

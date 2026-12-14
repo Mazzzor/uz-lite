@@ -1,5 +1,5 @@
 use crate::cache::TtlCache;
-use crate::model::{Episode, PlayLine, Source, SourceFormat, Vod, VodApiResp, VodClass, VodView};
+use crate::model::{Episode, PlayLine, Source, SourceFormat, Vod, VodClass, VodView};
 use crate::parse;
 use once_cell::sync::OnceCell;
 use reqwest::Client;
@@ -109,6 +109,8 @@ fn build_url(src: &Source, pairs: &[(&str, &str)]) -> Result<url::Url, String> {
     Ok(url)
 }
 
+const NO_SEARCH: &str = "暂不支持搜索";
+
 struct ResponseBody {
     format: SourceFormat,
     bytes: Vec<u8>,
@@ -120,6 +122,14 @@ impl ResponseBody {
             bytes.drain(..3);
         }
         let head = bytes.trim_ascii_start();
+        if head.len() < 100
+            && matches!(
+                std::str::from_utf8(head.trim_ascii()).ok(),
+                Some("暂不支持搜索" | "不支持搜索" | "搜索功能已关闭" | "暂未开放搜索")
+            )
+        {
+            return Err(NO_SEARCH.to_owned());
+        }
         let detected = match head.first() {
             Some(b'{') => SourceFormat::Json,
             Some(b'<')
@@ -161,6 +171,7 @@ async fn fetch_source(src: &Source, pairs: &[(&str, &str)]) -> Result<ResponseBo
                 crate::net::note_channel(target, ch.proxied);
                 return Ok(body);
             }
+            Err(e) if e == NO_SEARCH => return Err(e),
             Err(e) => errors.push(e),
         }
     }
@@ -196,7 +207,12 @@ fn parse_detail(body: &ResponseBody) -> Result<Vec<Vod>, String> {
         let r = crate::xmlapi::parse_list(&body.bytes)?;
         return Ok(r.items.into_iter().map(xml_vod_to_vod).collect());
     }
-    serde_json::from_slice::<VodApiResp>(&body.bytes)
+    // 详情只需 list；不要因无关的 code/total/pagecount 类型或空 class 拒绝整页。
+    #[derive(serde::Deserialize)]
+    struct DetailPage {
+        list: Vec<Vod>,
+    }
+    serde_json::from_slice::<DetailPage>(&body.bytes)
         .map(|r| r.list)
         .map_err(|e| format!("JSON 详情解析失败：{e}"))
 }
@@ -243,10 +259,12 @@ fn parse_cards(src_name: &str, body: &ResponseBody, limit: usize) -> Result<Card
     if body.format == SourceFormat::Xml {
         let r = crate::xmlapi::parse_list(b)?;
         let mut items = Vec::with_capacity(r.items.len().min(limit));
-        for v in r.items.into_iter().take(limit) {
-            if crate::adfilter::blocked(&v.type_name) {
-                continue;
-            }
+        for v in r
+            .items
+            .into_iter()
+            .filter(|v| !v.id.is_empty() && !crate::adfilter::blocked(&v.type_name))
+            .take(limit)
+        {
             items.push(VodView {
                 id: v.id,
                 name: v.name,
@@ -266,10 +284,12 @@ fn parse_cards(src_name: &str, body: &ResponseBody, limit: usize) -> Result<Card
 
     let parsed = parse::parse_list(b).map_err(|e| format!("解析错误: {}", e))?;
     let mut items = Vec::with_capacity(parsed.list.len().min(limit));
-    for c in parsed.list.into_iter().take(limit) {
-        if crate::adfilter::blocked(&c.type_name) {
-            continue;
-        }
+    for c in parsed
+        .list
+        .into_iter()
+        .filter(|c| !c.id.is_empty() && !crate::adfilter::blocked(&c.type_name))
+        .take(limit)
+    {
         items.push(VodView {
             id: c.id,
             // into_owned：无转义时仍是一次分配，有转义时复用已分配的内存
@@ -355,13 +375,19 @@ pub struct BrowsePage {
 /// 这样能同时排除「参数名被忽略」和「参数名有效但该分类恰好为空」。
 const TYPE_PARAM_CANDIDATES: &[&str] = &["type_id", "t", "type", "tid", "class"];
 
-/// 探测结果缓存：(源名, api) → 有效参数名。
+type SourceKey = (String, String, SourceFormat);
+
+fn source_key(src: &Source) -> SourceKey {
+    (src.name.clone(), src.api.clone(), src.format)
+}
+
+/// 同一源切换格式后，旧任务不能污染新格式的分类探测结果。
 ///
 /// 用 (name, api) 而不是只用 name：用户可能改源地址，改了就要重探。
-fn type_param_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), &'static str>>
-{
+fn type_param_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<SourceKey, &'static str>> {
     static C: once_cell::sync::OnceCell<
-        std::sync::Mutex<std::collections::HashMap<(String, String), &'static str>>,
+        std::sync::Mutex<std::collections::HashMap<SourceKey, &'static str>>,
     > = once_cell::sync::OnceCell::new();
     C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -426,8 +452,12 @@ async fn probe_sig(src: &Source, pairs: &[(&str, &str)]) -> Option<ProbeSig> {
 /// 实测两者都认分类参数，但 `ac=list` 的响应小一个数量级
 /// （360 源：6.5KB vs 52KB）。探测要打十几次请求，用轻的省带宽也省时间。
 async fn resolve_type_param(src: &Source) -> &'static str {
-    let key = (src.name.clone(), src.api.clone());
-    if let Some(p) = type_param_cache().lock().ok().and_then(|m| m.get(&key).copied()) {
+    let key = source_key(&src);
+    if let Some(p) = type_param_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).copied())
+    {
         return p;
     }
 
@@ -529,11 +559,11 @@ pub async fn probe_sig_pub(src: &Source, pairs: &[(&str, &str)]) -> Option<(Stri
 /// `{type_id, type_name}`，没有层级字段，前端无从判断哪个能点。
 /// 用户点到空分类就看到一片空白，体验等同 bug。
 fn type_alive_cache() -> &'static std::sync::Mutex<
-    std::collections::HashMap<(String, String), std::collections::HashMap<String, bool>>,
+    std::collections::HashMap<SourceKey, std::collections::HashMap<String, bool>>,
 > {
     static C: once_cell::sync::OnceCell<
         std::sync::Mutex<
-            std::collections::HashMap<(String, String), std::collections::HashMap<String, bool>>,
+            std::collections::HashMap<SourceKey, std::collections::HashMap<String, bool>>,
         >,
     > = once_cell::sync::OnceCell::new();
     C.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -549,7 +579,7 @@ fn learn_type_alive(src: &Source, type_id: &str, alive: bool) {
     if type_id.is_empty() {
         return;
     }
-    let key = (src.name.clone(), src.api.clone());
+    let key = source_key(&src);
     if let Ok(mut m) = type_alive_cache().lock() {
         m.entry(key).or_default().insert(type_id.to_string(), alive);
     }
@@ -597,7 +627,7 @@ fn spawn_probe_alive(src: Source, ids: Vec<String>) {
         return;
     }
     // 只探还没学过的，避免重复打网络
-    let key = (src.name.clone(), src.api.clone());
+    let key = source_key(&src);
     let known: std::collections::HashMap<String, bool> = type_alive_cache()
         .lock()
         .ok()
@@ -698,9 +728,13 @@ pub async fn live_classes(src: &Source) -> Vec<VodClass> {
         cls.clone()
     };
     // pid 过滤把分类全干掉说明该源 pid 语义和预期不同，退回不过滤
-    let base = if pid_filtered.is_empty() { cls.clone() } else { pid_filtered };
+    let base = if pid_filtered.is_empty() {
+        cls.clone()
+    } else {
+        pid_filtered
+    };
 
-    let key = (src.name.clone(), src.api.clone());
+    let key = source_key(&src);
     let known = type_alive_cache()
         .lock()
         .ok()
@@ -791,7 +825,9 @@ pub async fn browse(src: &Source, type_id: &str, page: u32) -> BrowsePage {
     //
     // 判据只看 items 是否非空，不看 total：实测 wujin 的父分类
     // 「综艺」返回 `total:2, list:[]`，按 total 判断会把它当成有数据。
-    learn_type_alive(src, type_id, !parsed.items.is_empty());
+    if let Some(alive) = category_evidence(page, !parsed.items.is_empty()) {
+        learn_type_alive(src, type_id, alive);
+    }
     BrowsePage {
         items: parsed.items,
         total: parsed.total,
@@ -799,6 +835,11 @@ pub async fn browse(src: &Source, type_id: &str, page: u32) -> BrowsePage {
         page: page.max(1),
         error: String::new(),
     }
+}
+
+// 翻过末页不代表整个分类为空；只有首页空结果可以作负面证据。
+fn category_evidence(page: u32, has_items: bool) -> Option<bool> {
+    (page <= 1 || has_items).then_some(has_items)
 }
 
 /// 并发采集所有启用源，返回精简卡片（按源标注），失败源跳过
@@ -835,7 +876,15 @@ pub async fn aggregate(
                     v
                 }
                 Err(e) => {
-                    crate::health::record_fail(&src.name, &e);
+                    if extra_ref.iter().any(|(k, _)| *k == "wd") {
+                        if e == NO_SEARCH {
+                            mark_no_search(&src);
+                        } else {
+                            crate::health::record_search_fail(&src.name, &e);
+                        }
+                    } else {
+                        crate::health::record_fail(&src.name, &e);
+                    }
                     Vec::new()
                 }
             }
@@ -857,14 +906,13 @@ pub async fn aggregate(
 /// 2. **结果本地校验**：部分源**忽略 wd 参数直接返回全量列表**。
 ///    实测「最大」源 wd=流浪地球 返回 20 条、命中 0 条（全是「现在就出发」之类）；
 ///    「wujin」源同样。若不过滤，搜「流浪地球」会出现一堆无关影片。
-///    故对结果做本地关键词匹配，不匹配的丢弃；同时把该源记为「不支持搜索」，
-///    后续搜索直接跳过，避免每次白下载 100KB+ 全量列表。
+///    本地过滤无关条目；仅当零命中且整批复现首页时暂时跳过这个源。
 pub async fn search(sources: &[Source], wd: &str) -> Vec<VodView> {
     let kw = wd.trim().to_lowercase();
 
     // 跳过已确认不支持搜索的源
     let usable: Vec<Source> = {
-        let bad = SEARCH_UNSUPPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        let bad = search_unsupported(sources);
         sources
             .iter()
             .filter(|s| s.enabled && !bad.contains(&s.name))
@@ -889,32 +937,50 @@ pub async fn search(sources: &[Source], wd: &str) -> Vec<VodView> {
         }
     }
 
-    // 有返回但零命中 → 该源忽略了 wd，记为不支持搜索
-    let learned: Vec<String> = returned
-        .iter()
-        .filter(|(name, n)| **n > 0 && matched.get(*name).copied().unwrap_or(0) == 0)
-        .map(|(name, _)| name.clone())
-        .collect();
-    if !learned.is_empty() {
-        let mut bad = SEARCH_UNSUPPORTED.lock().unwrap_or_else(|e| e.into_inner());
-        for n in learned {
-            bad.insert(n);
+    // 一次别名、演员名或模糊搜索未命中，不足以断言这个源不支持搜索。
+    for src in &usable {
+        let count = returned.get(&src.name).copied().unwrap_or(0);
+        if count < 3 || matched.contains_key(&src.name) {
+            continue;
+        }
+        let home_key = list_key(src, "list", &[("pg", "1")]);
+        let query_key = list_key(src, "videolist", &[("wd", wd)]);
+        if let (Some(home), Some(result)) =
+            (list_cache().get(&home_key), list_cache().get(&query_key))
+        {
+            if home.len() >= 3
+                && result.len() >= home.len()
+                && home
+                    .iter()
+                    .zip(&result)
+                    .all(|(a, b)| !a.id.is_empty() && a.id == b.id)
+            {
+                mark_no_search(src);
+            }
         }
     }
     out
 }
 
-/// 忽略 wd 参数、返回全量的源（运行时学习，避免重复浪费流量）
 static SEARCH_UNSUPPORTED: once_cell::sync::Lazy<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    std::sync::Mutex<std::collections::HashMap<SourceKey, std::time::Instant>>,
+> = once_cell::sync::Lazy::new(Default::default);
 
-/// 查询已被判定为「不支持搜索」的源（供设置页展示）
-pub fn search_unsupported() -> Vec<String> {
+fn mark_no_search(src: &Source) {
     SEARCH_UNSUPPORTED
         .lock()
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(source_key(src), std::time::Instant::now());
+}
+
+pub fn search_unsupported(sources: &[Source]) -> Vec<String> {
+    let mut bad = SEARCH_UNSUPPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    bad.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+    sources
+        .iter()
+        .filter(|s| s.enabled && bad.contains_key(&source_key(s)))
+        .map(|s| s.name.clone())
+        .collect()
 }
 
 fn parse_categories(body: &ResponseBody) -> Result<Vec<VodClass>, String> {
@@ -1020,23 +1086,34 @@ pub async fn detail(src: &Source, id: &str) -> Option<(Vod, Vec<PlayLine>)> {
 
 /// 解析 mac cms 播放串：线路用 $$$ 分隔，剧集用 # 分隔，标题$地址
 pub fn parse_play(from: &str, play: &str) -> Vec<PlayLine> {
-    let names: Vec<&str> = from.split("$$$").filter(|s| !s.is_empty()).collect();
-    let blocks: Vec<&str> = play.split("$$$").filter(|s| !s.is_empty()).collect();
+    // 保留空槽的下标，避免中间一条空线路把后面的名称错配给其他地址。
+    let names: Vec<_> = from.split("$$$").map(str::trim).collect();
     let mut lines = Vec::new();
-    for (i, block) in blocks.iter().enumerate() {
+    for (i, block) in play.split("$$$").enumerate() {
         let mut episodes = Vec::new();
         for seg in block.split('#') {
-            let seg = seg.trim();
-            if seg.is_empty() {
+            let (label, raw) = seg.split_once('$').unwrap_or(("", seg));
+            let url = raw.trim();
+            if url.is_empty() {
                 continue;
             }
-            let (title, url) = match seg.split_once('$') {
-                Some((t, u)) => (t.to_string(), u.to_string()),
-                None => (format!("第{}集", episodes.len() + 1), seg.to_string()),
+            let title = if label.trim().is_empty() {
+                format!("第{}集", episodes.len() + 1)
+            } else {
+                label.trim().to_owned()
             };
-            episodes.push(Episode { title, url });
+            episodes.push(Episode {
+                title,
+                url: url.to_owned(),
+            });
         }
-        let name = names.get(i).copied().unwrap_or("默认线路").to_string();
+        if episodes.is_empty() {
+            continue;
+        }
+        let name = match names.get(i).copied().unwrap_or_default() {
+            "" => format!("线路 {}", i + 1),
+            value => value.to_owned(),
+        };
         lines.push(PlayLine { name, episodes });
     }
     lines
@@ -1171,6 +1248,109 @@ fn url_encode(s: &str) -> String {
 #[cfg(test)]
 mod interface_tests {
     use super::*;
+
+    #[test]
+    fn mixed_format_cache_and_search_are_independent() {
+        let mut xml = Source::new("mixed-cache", "https://example.invalid/api.php/provide/vod");
+        xml.format = SourceFormat::Xml;
+        let json = Source {
+            format: SourceFormat::Json,
+            ..xml.clone()
+        };
+        assert_ne!(source_key(&xml), source_key(&json));
+        assert_ne!(list_key(&xml, "list", &[]), list_key(&json, "list", &[]));
+        for fmt in [SourceFormat::Json, SourceFormat::Xml] {
+            let error = ResponseBody::parse(fmt, "暂不支持搜索".as_bytes().to_vec())
+                .err()
+                .unwrap();
+            assert_eq!(error, NO_SEARCH);
+        }
+        mark_no_search(&xml);
+        assert!(search_unsupported(&[json]).is_empty());
+        assert_eq!(search_unsupported(&[xml]), ["mixed-cache"]);
+    }
+
+    #[test]
+    fn mixed_json_scalar_fields_and_detail_metadata() {
+        let raw = r#"{"code":"1","pagecount":"2","total":"10","class":null,"list":[
+            {"vod_id":42,"vod_name":"Test","vod_pic":null,"vod_year":2026,"vod_remarks":null,
+             "vod_douban_score":8.5,"vod_actor":null,"vod_play_from":"JSON","vod_play_url":"A$https://example.invalid/a"}]}"#;
+        let body = ResponseBody::parse(SourceFormat::Json, raw.as_bytes().to_vec()).unwrap();
+        let page = parse_cards("j", &body, 12).unwrap();
+        assert_eq!(page.items[0].year, "2026");
+        assert_eq!(page.items[0].pic, "");
+        let vod = parse_detail(&body).unwrap().remove(0);
+        assert_eq!(vod.vod_douban_score, "8.5");
+        assert_eq!(vod.vod_actor, "");
+        assert_eq!(vod.vod_play_from, "JSON");
+    }
+
+    #[test]
+    fn mixed_xml_attributes_and_empty_lines() {
+        let raw = r#"<rss><class><ty pid="1" id="7">A</ty><ty type_pid='1' id = '8'>B</ty></class>
+            <list pagecount='3'><video><id>42</id><name>Test</name><dl>
+            <dd flag="empty"/><dd flag = 'XML'><![CDATA[A$https://example.invalid/b]]></dd>
+            </dl></video></list></rss>"#;
+        let body = ResponseBody::parse(SourceFormat::Xml, raw.as_bytes().to_vec()).unwrap();
+        let cats = parse_categories(&body).unwrap();
+        assert_eq!(cats[0].type_id, "7");
+        assert_eq!(cats[1].type_id, "8");
+        assert_eq!(cats[1].type_pid, "1");
+        assert_eq!(parse_cards("x", &body, 12).unwrap().pagecount, 3);
+        let vod = parse_detail(&body).unwrap().remove(0);
+        assert_eq!(vod.vod_play_from, "XML");
+        assert_eq!(vod.vod_play_url, "A$https://example.invalid/b");
+    }
+
+    #[test]
+    fn audit_empty_lines_and_urls_do_not_shift_episodes() {
+        let lines = parse_play(
+            " A $$$B$$$ C ",
+            "第1集$ https://a.invalid/a #坏集$ $$$$$$第3集$https://c.invalid/c",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].name, "A");
+        assert_eq!(lines[1].name, "C");
+        assert_eq!(lines[0].episodes.len(), 1);
+        assert_eq!(lines[0].episodes[0].url, "https://a.invalid/a");
+        assert!(parse_play("A", "#空集$ #").is_empty());
+    }
+
+    #[test]
+    fn audit_card_limit_applies_after_filter() {
+        let json = r#"{"list":[{"vod_id":1,"vod_name":"AD","type_name":"广告"},{"vod_id":2,"vod_name":"正片","type_name":"电影"}]}"#;
+        let xml = r#"<rss><list><video><id>1</id><name>AD</name><type>广告</type></video><video><id>2</id><name>正片</name><type>电影</type></video></list></rss>"#;
+        for text in [json, xml] {
+            let body = ResponseBody::parse(SourceFormat::Auto, text.as_bytes().to_vec()).unwrap();
+            let cards = parse_cards("test", &body, 1).unwrap().items;
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].id, "2");
+        }
+    }
+
+    #[test]
+    fn audit_empty_tail_is_not_an_empty_category() {
+        assert_eq!(category_evidence(2, false), None);
+        assert_eq!(category_evidence(1, false), Some(false));
+        assert_eq!(category_evidence(8, true), Some(true));
+    }
+
+    #[tokio::test]
+    async fn audit_search_mismatch_must_not_disable_next_keyword() {
+        let src = Source::new("audit_search", "https://audit.invalid/vod");
+        for wd in ["无关", "目标"] {
+            let entry = VodView {
+                source: src.name.clone(),
+                name: "目标影片".into(),
+                id: "1".into(),
+                ..Default::default()
+            };
+            list_cache().put(list_key(&src, "videolist", &[("wd", wd)]), vec![entry]);
+        }
+        let sources = std::slice::from_ref(&src);
+        assert!(search(sources, "无关").await.is_empty());
+        assert_eq!(search(sources, "目标").await.len(), 1);
+    }
 
     #[test]
     fn explicit_format_changes_only_format_and_requested_query_fields() {

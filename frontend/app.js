@@ -19,6 +19,14 @@ let episodeControls;
 let detailItem = null;
 let returnFocus = null;
 
+// 设置页重新打开前先等上次写入；局部音量/连播更新与整份偏好按操作顺序提交。
+let settingsTail = Promise.resolve();
+function writeSettings(job) {
+  const result = settingsTail.then(job);
+  settingsTail = result.catch(() => {});
+  return result;
+}
+
 function sourceCount() {
   $('#src-count').textContent = `已启用 ${STATE.sources.filter(s => s.enabled).length} 个源`;
 }
@@ -46,6 +54,7 @@ function bindFavorite(button, item) {
       const added = await library.toggle(item);
       refresh();
       if (detailItem && $('#fav-btn')) bindFavorite($('#fav-btn'), detailItem);
+      if (currentView === 'fav') renderFav();
       toast(added ? '已收藏' : '已取消收藏');
     } catch { /* library reports the write error */ }
     finally { button.disabled = false; }
@@ -71,17 +80,20 @@ function toast(msg) {
 
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
-// 封面图缓存：内存 Map 避免重复 invoke，Rust 侧再落磁盘
+// 合并同一封面的并发加载。失败不缓存，避免某次断网导致整次会话都没有海报。
 const coverCache = new Map();
-async function coverSrc(url) {
-  if (!url) return '';
-  if (coverCache.has(url)) return coverCache.get(url);
-  try {
-    const data = await invoke('cover', { url });
-    const v = data || '';
-    coverCache.set(url, v);
-    return v;
-  } catch { coverCache.set(url, ''); return ''; }
+const COVER_LIMIT = 160;
+function coverSrc(url) {
+  if (!url) return Promise.resolve('');
+  const cached = coverCache.get(url);
+  if (cached) return cached;
+  const task = invoke('cover', {url}).catch(() => '').then(data => {
+    if (!data && coverCache.get(url) === task) coverCache.delete(url);
+    return data || '';
+  });
+  if (coverCache.size >= COVER_LIMIT) coverCache.delete(coverCache.keys().next().value);
+  coverCache.set(url, task);
+  return task;
 }
 
 // 渐进式填充封面：先渲染卡片（占位色），封面到位后逐个替换
@@ -90,15 +102,19 @@ function hydrateCovers(root) {
   root.querySelectorAll('img[data-cover]').forEach(async img => {
     const url = img.dataset.cover;
     const name = img.dataset.name || '';
-    const src = await coverSrc(url);
-    if (src) { img.src = src; img.classList.add('loaded'); return; }
-    img.classList.add('failed');
-    // 用片名首字做占位，比纯黑块可读
-    const ch = (name.trim()[0] || '影');
-    const fb = document.createElement('div');
-    fb.className = 'cover-fb';
-    fb.textContent = ch;
-    img.replaceWith(fb);
+    const task = coverSrc(url);
+    const src = await task;
+    const fallback = () => {
+      if (coverCache.get(url) === task) coverCache.delete(url);
+      const fb = document.createElement('div');
+      fb.className = 'cover-fb';
+      fb.textContent = Array.from(name.trim())[0] || '影';
+      img.replaceWith(fb);
+    };
+    if (!src) { fallback(); return; }
+    img.onerror = fallback;
+    img.src = src;
+    img.classList.add('loaded');
   });
 }
 
@@ -133,19 +149,21 @@ function appendCatalog(grid, hint) {
   };
 }
 
+function noSourcePage(title) {
+  const message = STATE.sources.length ? '所有视频源均已停用。' : '尚未添加视频源。本软件不提供影视资源。';
+  $('#view').innerHTML = `<div class="page-title">${title}</div>
+    <div class="empty">${message} <button id="diag-set" class="chip">管理视频源</button></div>`;
+  bindDiagnosis();
+}
+
 async function renderHome() {
   const view = $('#view');
   const seq = ++catalogSeq;
   const n = STATE.sources.filter(s=>s.enabled).length;
+  if (!n) return noSourcePage('首页');
   view.innerHTML = `<section class="section" id="continue" hidden></section><div class="page-title">最近更新 <small><span class="spin"></span> 正在并发采集 ${n} 个源…</small></div>
     <div id="grid" class="grid">${skeletonCards(8)}</div>`;
   renderContinue();
-  if (!n) {
-    $('.page-title small').textContent = '';
-    $('#grid').outerHTML = '<div class="empty">还没有启用视频源。 <button id="diag-set" class="chip">去设置添加或启用</button></div>';
-    bindDiagnosis();
-    return;
-  }
   const grid = $('#grid');
   const hint = $('.page-title small');
   const current = () => seq === catalogSeq;
@@ -190,10 +208,15 @@ async function emptyDiagnosisHTML() {
 function bindDiagnosis() {
   if ($('#diag-retry')) $('#diag-retry').onclick = async () => {
     const seq = catalogSeq;
-    await invoke('clear_caches');
-    if (seq === catalogSeq) renderHome();
+    try {
+      await invoke('clear_caches');
+      if (seq === catalogSeq) renderHome();
+    } catch (err) { if (seq === catalogSeq) toast('刷新失败：' + err); }
   };
-  if ($('#diag-set')) $('#diag-set').onclick = () => nav('settings');
+  if ($('#diag-set')) $('#diag-set').onclick = async () => {
+    await nav('settings');
+    $('#add-src')?.closest('.setting-group')?.scrollIntoView({block:'center'});
+  };
 }
 
 // 骨架卡片：立即给出视觉反馈，避免白屏等待
@@ -290,7 +313,10 @@ function plInit() {
   bar.addEventListener('mouseleave', () => $('#pl-tip').classList.remove('show'));
 
   // ---- 播放/暂停 ----
-  episodeControls = createEpisodeControls(v, STATE, enabled => invoke('set_auto_next',{ enabled }), toast);
+  episodeControls = createEpisodeControls(v, STATE, enabled => writeSettings(async () => {
+    await invoke('set_auto_next', {enabled});
+    STATE.settings.auto_next = enabled;
+  }), toast);
   $('#pl-play').onclick = () => (v.paused ? v.play().catch(() => {}) : v.pause());
   v.addEventListener('play', () => {
     $('#pl-play').textContent = '❚❚';
@@ -340,7 +366,7 @@ function plInit() {
     plShowCtrl(true);
     toast(`音量 ${Math.round(v.volume * 100)}%`);
   }, { passive: false });
-  $('#pl-mute').onclick = () => { v.muted = !v.muted; plUpdateVol(); };
+  $('#pl-mute').onclick = toggleMute;
   v.addEventListener('volumechange', plUpdateVol);
 
   // ---- 倍速 ----
@@ -430,9 +456,19 @@ function plUpdateProgress() {
   $('#pl-buf').style.width = bufPct + '%';
 }
 
+function toggleMute() {
+  const v = PL.video;
+  if (!v.volume) {
+    v.volume = PL.lastVolume || STATE.settings.volume || 0.5;
+    v.muted = false;
+  } else v.muted = !v.muted;
+  plUpdateVol();
+}
+
 function plUpdateVol() {
   const v = PL.video;
   if (!v) return;
+  if (v.volume > 0) PL.lastVolume = v.volume;
   const val = v.muted ? 0 : v.volume;
   $('#pl-vol-fill').style.width = (val * 100) + '%';
   $('#pl-vol-dot').style.left = (val * 100) + '%';
@@ -679,7 +715,7 @@ function plShowCtx(x, y) {
     <div class="ctx-group">
       <div class="ctx-title">播放</div>
       <button data-act="loop" class="${v.loop ? 'on' : ''}">${v.loop ? '✓ ' : ''}循环播放</button>
-      <button data-act="mute">${v.muted ? '取消静音' : '静音'}</button>
+      <button data-act="mute">${v.muted || !v.volume ? '取消静音' : '静音'}</button>
     </div>
     <div class="ctx-group">
       <div class="ctx-title">信息</div>
@@ -702,7 +738,7 @@ function plShowCtx(x, y) {
       v.loop = !v.loop;
       episodeControls.refresh();
     } else if (b.dataset.act === 'mute') {
-      v.muted = !v.muted;
+      toggleMute();
     }
     plCloseCtx();
   });
@@ -764,10 +800,7 @@ let catSeq = 0;
 
 function renderCat() {
   const enabled = STATE.sources.filter(s => s.enabled);
-  if (!enabled.length) {
-    $('#view').innerHTML = `<div class="page-title">分类</div>${emptyHTML('没有启用的视频源，先去设置里添加')}`;
-    return;
-  }
+  if (!enabled.length) return noSourcePage('分类');
   // 上次选的源可能被禁用/删掉了，回退到第一个
   if (!catSrc || !enabled.some(s => s.name === catSrc)) {
     catSrc = enabled[0].name;
@@ -797,6 +830,9 @@ function renderCat() {
 async function loadClasses() {
   const seq = ++catSeq;
   const body = $('#cat-body');
+  $('#cat-list').replaceChildren();
+  $('#cat-sub').textContent = '';
+  catClasses = [];
   if (body) body.innerHTML = `<div class="empty"><span class="spin"></span> 载入分类…</div>`;
   let cls = [];
   try { cls = await invoke('classes', { sourceName: catSrc }); }
@@ -808,6 +844,8 @@ async function loadClasses() {
     return;
   }
   if (seq !== catSeq || currentView !== 'cat' || !document.contains(body)) return;
+  cls = cls.filter(c => c.type_id != null && String(c.type_id).trim())
+    .map(c => ({...c, type_id:String(c.type_id)}));
   catClasses = cls;
   if (!cls.length) {
     if (body) body.innerHTML = emptyHTML('这个源没有提供分类接口，直接用搜索找片');
@@ -888,8 +926,15 @@ async function loadPage() {
   if ($('#pg-prev')) $('#pg-prev').onclick = () => { if (catPage > 1) { catPage--; loadPage(); scrollTop(); } };
   if ($('#pg-next')) $('#pg-next').onclick = () => { catPage++; loadPage(); scrollTop(); };
   const jump = () => {
-    const v = Math.max(1, parseInt($('#pg-input').value, 10) || 1);
-    catPage = maxPage ? Math.min(v, maxPage) : v;
+    const input = $('#pg-input');
+    const v = input.valueAsNumber;
+    if (!Number.isInteger(v) || v < 1 || v > 4294967295 || (maxPage && v > maxPage)) {
+      input.value = catPage;
+      toast(maxPage ? '请输入 1 到 ' + maxPage + ' 之间的整数页码' : '请输入有效的正整数页码');
+      return;
+    }
+    if (v === catPage) return;
+    catPage = v;
     loadPage(); scrollTop();
   };
   if ($('#pg-go')) $('#pg-go').onclick = jump;
@@ -899,6 +944,7 @@ async function loadPage() {
 function scrollTop() { window.scrollTo({ top: 0, behavior: 'smooth' }); }
 
 function renderSearch() {
+  if (!STATE.sources.some(s => s.enabled)) return noSourcePage('搜索');
   $('#view').innerHTML = `
     <div class="page-title">搜索</div>
     <div class="searchbar"><input id="kw" placeholder="输入片名，回车搜索全部视频源…"><button id="do-search">搜索</button></div>
@@ -917,34 +963,46 @@ function renderSearch() {
       sourceName => invoke('search', {wd:kw, sourceName}), current,
       appendCatalog($('.grid',results), $('small',results)));
     if (!current()) return;
+    const unsupported = await invoke('search_unsupported').catch(() => []);
+    if (!current()) return;
+    const enabled = STATE.sources.filter(s => s.enabled && !unsupported.includes(s.name));
     if (!total) {
-      // 区分「搜了但没结果」和「源全挂了」—— 这两种情况用户要做的事完全不同
-      let unsupported = [];
-      try { unsupported = await invoke('search_unsupported'); } catch {}
-      if (!current()) return;
-      const enabled = STATE.sources.filter(s => s.enabled && !unsupported.includes(s.name));
       const health = await invoke('source_health').catch(() => []);
       if (!current()) return;
-      if (!enabled.length || failed >= enabled.length || enabled.every(s => health.some(h => h.name === s.name && (h.tripped || h.last_ms < 0)))) {
-        results.innerHTML = emptyHTML(enabled.length ? '视频源暂时无法连接，请稍后重试' : '没有可搜索的视频源，请检查设置');
-        return;
+      if (!enabled.length) {
+        results.innerHTML = emptyHTML('当前视频源暂不支持搜索，请到首页或分类浏览');
+      } else if (failed >= enabled.length || enabled.every(s => health.some(h => h.name === s.name && (h.tripped || h.last_ms < 0)))) {
+        results.innerHTML = emptyHTML('搜索请求未成功，请稍后重试或到分类浏览');
+      } else {
+        results.innerHTML = `<div class="empty">
+          <div class="ico">🔍</div>
+          <div style="font-size:16px;color:var(--txt);margin-bottom:8px">没有找到「${esc(kw)}」</div>
+          <div>试试更短的关键词，或换用片名的一部分</div>
+        </div>`;
       }
-      const extra = unsupported.length
-        ? `<div style="margin-top:14px;font-size:12px;opacity:.75">
-             已自动跳过不支持关键词搜索的源：${unsupported.map(esc).join('、')}
-           </div>`
-        : '';
-      results.innerHTML = `<div class="empty">
-        <div class="ico">🔍</div>
-        <div style="font-size:16px;color:var(--txt);margin-bottom:8px">没有找到「${esc(kw)}」</div>
-        <div>试试更短的关键词，或换用片名的一部分</div>${extra}
-      </div>`;
-      return;
+    }
+    if (unsupported.length) {
+      const note = document.createElement('div');
+      note.className = 'hint-line';
+      note.textContent = '暂不支持搜索：' + unsupported.join('、') + '。仍可在首页和分类浏览。';
+      if (total) $('.page-title',results).after(note);
+      else results.append(note);
     }
   };
   $('#do-search').onclick = go;
-  $('#kw').onkeydown = e => { if (e.key === 'Enter') go(); };
+  $('#kw').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) go(); };
+  $('#kw').oninput = e => {
+    if (!e.target.value.trim()) { ++query; results.replaceChildren(); }
+  };
   $('#kw').focus();
+}
+
+function refreshResume() {
+  const button = $('#play-btn');
+  if (!button || !detailItem) return;
+  const recent = library.recent(detailItem);
+  button.textContent = recent && recent.progress < 1
+    ? '▶ 继续播放 ' + library.episode(recent) : '▶ 立即播放';
 }
 
 async function openDetail(v) {
@@ -978,7 +1036,12 @@ async function openDetail(v) {
   catch { d = null; }
   if (viewSeq !== seq) return;
   if (!d) {
-    $('#detail').innerHTML = emptyHTML('暂时无法打开这部影片，请返回重试或换源');
+    const detail = $('#detail');
+    detail.innerHTML = emptyHTML('暂时无法打开这部影片，请返回重试或换源');
+    if (library.favorite(v)) {
+      detail.insertAdjacentHTML('beforeend','<button class="chip" id="fav-btn"></button>');
+      bindFavorite($('#fav-btn'), v);
+    }
     return;
   }
   const lines = d.vod_play_from?.split('$$$').filter(Boolean) || [];
@@ -1002,8 +1065,7 @@ async function openDetail(v) {
       </div>
     </div>`;
   hydrateCovers($('#detail'));
-  const recent = library.recent(v);
-  if (recent && recent.progress < 1) $('#play-btn').textContent = '▶ 继续播放 ' + library.episode(recent);
+  refreshResume();
   $('#play-btn').onclick = () => openPlayer(v, d.vod_name);
   bindFavorite($('#fav-btn'), v);
 }
@@ -1017,6 +1079,7 @@ async function openPlayer(v, title, record = library.recent(v)) {
   playerCtx = v;
   playerTitle = (title || v.name || '').replace(/\s{2,}/g, ' ').trim();
   epUserToggled = false;
+  PL.video.loop = false;
   $('#app').inert = true;
   $('#player').classList.remove('hidden');
   $('#p-back').focus();
@@ -1106,7 +1169,17 @@ function saveProgress(ended = false) {
   library.save(playerCtx, playback.title, playback.line, value);
 }
 
+function showRoute(label = '', reason = '') {
+  const badge = $('#p-route');
+  badge.hidden = !label;
+  badge.textContent = label;
+  badge.title = reason || label;
+  badge.classList.toggle('fallback', !!reason);
+  badge.setAttribute('aria-label', reason ? label + '，' + reason : label);
+}
+
 function stopMedia() {
+  showRoute();
   episodeControls.cancel();
   ++playSeq;
   clearTimeout(playback?.startupTimer);
@@ -1279,17 +1352,34 @@ async function playURL(original, title, line, resume) {
 
   let parsed = null;
   if (isHlsUrl(original) && STATE.parses?.some(p => p.enabled)) {
+    showRoute('解析中');
     showStage('正在解析播放地址…', true);
     try { parsed = await invoke('resolve_play_url', { url: original }); }
     catch { /* 接口不可用不影响原线路 */ }
     if (seq !== playSeq) return;
-    if (!parsed?.url) toast('解析未成功，正在使用原线路');
+    if (!parsed?.url) {
+      toast('解析未成功，正在使用原线路');
+      loadMedia(original, null, '解析未返回可用地址');
+      return;
+    }
   }
   loadMedia(original, parsed);
 }
 
+function hlsNetworkReason(data) {
+  const detail = data.details || '';
+  const sn = data.frag?.sn;
+  const part = /^key/i.test(detail) ? '解密密钥'
+    : sn === 'initSegment' ? '视频初始化数据'
+    : /^manifest|^level/i.test(detail) ? '播放清单'
+    : Number.isInteger(sn) ? '视频分片（序号 ' + sn + '）' : '网络请求';
+  const code = data.response?.code || data.networkDetails?.status;
+  return part + (/timeout/i.test(detail) ? '超时' : '加载失败') + (code ? ' · HTTP ' + code : '');
+}
+
 // 每次挂载有独立序号；回退不重新调用解析接口，也不让旧事件影响新线路。
-function loadMedia(original, parsed) {
+function loadMedia(original, parsed, fallbackReason = '') {
+  showRoute(parsed ? '解析线路' : '原线路', fallbackReason);
   const seq = playSeq;
   const video = $('#video');
   const url = parsed?.url || original;
@@ -1300,36 +1390,38 @@ function loadMedia(original, parsed) {
   thumbReset(url);
   showStage('正在加载…', true);
 
-  function fail() {
+  function fail(reason = '媒体加载失败') {
     if (seq !== playSeq) return;
     const {title, line, src, started, last} = playback;
     const progress = started && Number.isFinite(video.duration) && video.duration > 0
       ? video.currentTime / video.duration : last ?? position;
     stopMedia();
     if (!parsed) {
-      showStage('播放失败，请重新选集或切换线路', false);
+      showRoute('原线路', reason);
+      showStage('播放失败：' + reason + '，请重新选集或切换线路', false);
       return;
     }
     playback = {title, line, src, resume: progress, started: false, savedAt: 0, last: null};
-    toast('解析线路不可用，已切回原线路');
-    loadMedia(original, null);
+    toast(reason + '，已切回原线路');
+    loadMedia(original, null, reason);
   }
 
-  // 限制首帧等待时间，不能因为解析返回 200 就一直等待坏清单或分片。
-  // 只给固定 5 秒会把"还在正常下载分片、只是起播慢"的解析线路判死：用户看到画面或
-  // 预加载已经有进展，却突然收到「解析线路不可用，已切回原线路」。改成停顿看门狗：
-  // 5 秒没有任何字节/分片进展才回退，有进展就续命；整条解析线路最多等 30 秒，届时仍未起播同样回退。
-  // 实测单个分片 1.4MB 经代理要 5~10 秒才下完，不能只按「完成的分片」算进展。
+  // 只在本次挂载尚未起播时计时。首帧之后，预加载、拖动和恢复缓冲都不能重启计时器。
+  // 播放中的真实致命错误仍由 video.onerror / Hls.ERROR 单独处理。
   const stall = parsed ? 5000 : 35000;
   const deadline = performance.now() + (parsed ? 30000 : 35000);
   let waitingTap = false;
-  const arm = () => {
-    if (seq !== playSeq || waitingTap) return;
+  const starting = () => seq === playSeq && !playback.started && !waitingTap;
+  function arm() {
+    if (!starting()) return;
     clearTimeout(playback.startupTimer);
-    playback.startupTimer = setTimeout(fail, Math.max(0, Math.min(stall, deadline - performance.now())));
-  };
-  // 只有真实数据进展才续命：清单解析成功不算（实测坏清单也能过清单校验，却拉不到可用分片）。
-  const alive = () => { if (seq === playSeq && parsed && !waitingTap) arm(); };
+    const remaining = Math.max(0, deadline - performance.now());
+    playback.startupTimer = setTimeout(() => {
+      if (!starting()) return;
+      fail(remaining <= stall ? '起播超时' : '解析线路连续 5 秒无进展');
+    }, Math.min(stall, remaining));
+  }
+  const alive = () => { if (parsed) arm(); };
   arm();
   function start() {
     if (seq !== playSeq) return;
@@ -1362,6 +1454,7 @@ function loadMedia(original, parsed) {
   video.onplaying = () => {
     if (seq !== playSeq) return;
     clearTimeout(playback.startupTimer);
+    playback.startupTimer = null;
     playback.completed = false;
     hideStage();
     refreshPoster(video);
@@ -1372,7 +1465,10 @@ function loadMedia(original, parsed) {
       if (!playback.track && !PL.warmed && PL.srcURL) { PL.warmed = true; thumbWarmup(); }
     }
   };
-  video.onerror = fail;
+  video.onerror = () => {
+    const reasons = {2: '网络连接中断', 3: '视频解码失败', 4: '媒体格式或地址不可用'};
+    fail(reasons[video.error?.code]);
+  };
   video.onpause = () => { if (seq === playSeq) saveProgress(video.ended); };
   video.onended = () => {
     if (seq !== playSeq || !playback.started || playback.completed) return;
@@ -1399,6 +1495,7 @@ function loadMedia(original, parsed) {
   // SegFast 后台会话收到字节就把进展喂给看门狗：分片很大、经代理下载慢时，
   // 首个分片完成前也可能已经下载了好几秒，不能被当成卡死切回原线路。
   track.onProgress = alive;
+  track.onSupportRetry = alive;
   // hls.js 自带有限的分片和清单重试。fatal 表示这些重试已耗尽。
   try {
     const stream = hls = new window.Hls({
@@ -1408,8 +1505,8 @@ function loadMedia(original, parsed) {
       maxMaxBufferLength: 60,
       enableWorker: true,
       lowLatencyMode: false,
-      // fLoader 只拦截分片请求；清单、密钥仍走原生加载器
-      fLoader: segLoader(track),
+      // 清单走原生通道；分片与 AES-128 密钥可在当前会话内补载。
+      loader: segLoader(track),
     });
     stream.on(window.Hls.Events.MANIFEST_PARSED, () => {
       if (seq !== playSeq) return;
@@ -1423,7 +1520,11 @@ function loadMedia(original, parsed) {
       catch { track.release(); } // 不支持的清单保持常规播放。
     });
     stream.on(window.Hls.Events.ERROR, (_event, data) => {
-      if (data.fatal) fail();
+      if (!data.fatal) return;
+      const types = window.Hls.ErrorTypes;
+      if (data.type === types.NETWORK_ERROR) fail('网络错误：' + hlsNetworkReason(data));
+      else if (data.type === types.MEDIA_ERROR) fail('媒体处理失败');
+      else fail();
     });
     // 分片真正下载/入缓冲才算「有进展」，用来给起播看门狗续命。
     for (const name of ['FRAG_LOADED', 'FRAG_BUFFERED']) {
@@ -1473,8 +1574,22 @@ function renderFav() {
 
 async function renderSettings() {
   const seq = viewSeq;
-  const s = await invoke('get_state');
+  $('#view').innerHTML = '<div class="empty">正在读取设置…</div>';
+  await settingsTail;
   if (seq !== viewSeq) return;
+  let s;
+  try { s = await invoke('get_state'); }
+  catch (err) {
+    if (seq === viewSeq) $('#view').innerHTML = emptyHTML('设置读取失败：' + err);
+    return;
+  }
+  if (seq !== viewSeq) return;
+  function syncLists(snapshot) {
+    STATE.sources = snapshot.sources;
+    STATE.parses = snapshot.parses || [];
+    sourceCount();
+  }
+  syncLists(s);
   const cfg = s.settings;
   // 界面上已移除「默认倍速 / 弹幕」，但后端字段保留着，
   // 保存时沿用原值，避免把用户已存的配置清成默认。
@@ -1515,7 +1630,7 @@ async function renderSettings() {
         <span style="margin-left:auto"><button class="mini" id="add-parse">+ 新增</button></span></h3>
       <div class="hint-line" style="margin-bottom:10px">
         用于把 m3u8 直链转成去广告地址。<b>只对 .m3u8 生效</b>，解析失败会自动回退原始地址，不影响播放。
-        模板用 <code>{url}</code> 占位，例如 <code>http://host/jx/?url={url}</code>
+        请自行填写解析接口，用 <code>{url}</code> 代表视频地址。
       </div>
       <div id="parses"></div>
     </div>
@@ -1542,6 +1657,7 @@ async function renderSettings() {
   // 源健康度：把「成功/失败次数、最近延迟、是否熔断」摊开
   (async () => {
     try {
+      if (!s.sources.length) return;
       const h = await invoke('source_health');
       if (seq !== viewSeq || !h.length) return;
       $('#health').innerHTML = `<div style="font-size:12px;color:var(--sub);margin-bottom:8px">
@@ -1555,14 +1671,19 @@ async function renderSettings() {
     } catch {}
   })();
   $('#clr-img').onclick = async () => {
-    await invoke('imgcache_clear');
-    coverCache.clear();
-    $('#imgc').textContent = '0 张 · 0.0 MB';
-    toast('封面缓存已清空');
+    try {
+      await invoke('imgcache_clear');
+      coverCache.clear();
+      if (seq !== viewSeq) return;
+      $('#imgc').textContent = '0 张 · 0.0 MB';
+      toast('封面缓存已清空');
+    } catch (err) { if (seq === viewSeq) toast('清除失败：' + err); }
   };
   $('#clr-list').onclick = async () => {
-    await invoke('clear_caches');
-    toast('列表缓存已刷新');
+    try {
+      await invoke('clear_caches');
+      if (seq === viewSeq) toast('列表缓存已刷新');
+    } catch (err) { if (seq === viewSeq) toast('刷新失败：' + err); }
   };
 
   // 视频落地文件：当前集播完即弃，残留只可能来自崩溃或异常退出。
@@ -1580,13 +1701,14 @@ async function renderSettings() {
     try {
       const [bytes, files] = await invoke('seg_purge');
       const [left, count] = await invoke('seg_usage');
+      if (seq !== viewSeq) return;
       $('#segsz').textContent = count ? segFmtBytes(left)+' · '+count+' 个文件' : '无残留';
       toast(files ? `已清除 ${segFmtBytes(bytes)}（${files} 个文件）` : '没有需要清除的文件');
     } catch (e) { toast('清除失败：' + e); }
   };
 
   // Each preference is independent of the source lists. Preserve newer volume changes.
-  let saving = Promise.resolve();
+  let revision = 0;
   const delay = $('#auto-delay');
   const savePreferences = () => {
     if (!delay.validity.valid) {
@@ -1595,24 +1717,38 @@ async function renderSettings() {
       return;
     }
     const font = $('#font');
-    if (!font.value || !font.reportValidity()) return;
+    if (!font.value || !font.validity.valid) {
+      font.value = STATE.settings.font_scale;
+      toast('字体缩放应在 0.8 到 1.5 之间');
+      return;
+    }
     const prefs = {
       speed: cfg0.speed, danmu: cfg0.danmu, ad_filter: $('#adf').checked,
       auto_next: $('#auto-next').checked, auto_next_delay: delay.valueAsNumber,
       history: $('#hist').checked, tv_mode: $('#tv').checked, font_scale: +font.value,
       block_classes: $('#blk').value.split(/[,，]/).map(x => x.trim()).filter(Boolean),
     };
-    saving = saving.then(async () => {
+    const ticket = ++revision;
+    return writeSettings(async () => {
       const settings = { ...prefs, volume: STATE.settings.volume };
       await invoke('set_settings', { s: settings });
       STATE.settings = settings;
       document.documentElement.style.setProperty('--hs', settings.tv_mode ? 1.2 : settings.font_scale);
-      toast('设置已保存');
+      if (seq === viewSeq && ticket === revision) toast('设置已保存');
     }).catch(e => {
-      if (delay.valueAsNumber === prefs.auto_next_delay) delay.value = STATE.settings.auto_next_delay ?? 5;
+      if (seq !== viewSeq || ticket !== revision) return;
+      const saved = STATE.settings;
+      for (const [selector, key] of [['#hist','history'],['#tv','tv_mode'],['#adf','ad_filter'],['#auto-next','auto_next']]) {
+        if ($(selector).checked === prefs[key]) $(selector).checked = saved[key] ?? (key === 'auto_next');
+      }
+      if (delay.valueAsNumber === prefs.auto_next_delay) delay.value = saved.auto_next_delay ?? 5;
+      if (font.valueAsNumber === prefs.font_scale) font.value = saved.font_scale;
+      const blocked = $('#blk');
+      if (blocked.value.split(/[,，]/).map(x=>x.trim()).filter(Boolean).join(',') === prefs.block_classes.join(',')) {
+        blocked.value = saved.block_classes.join(',');
+      }
       toast('设置未保存：' + e);
     });
-    return saving;
   };
   $$('.setting-row input').forEach(el => {
     el.onchange = savePreferences;
@@ -1627,6 +1763,7 @@ async function renderSettings() {
     $('#bench').disabled = true;
     try {
       const res = await invoke('bench');
+      if (seq !== viewSeq) return;
       res.forEach(([name, ms]) => {
         const i = srcList.findIndex(x => x.name === name);
         if (i < 0) return;
@@ -1635,6 +1772,8 @@ async function renderSettings() {
         el.textContent = ms < 0 ? '失败' : ms + 'ms';
         el.style.color = ms < 0 ? '#ff5c5c' : (ms < 800 ? '#3fb950' : '#d29922');
       });
+    } catch (err) {
+      if (seq === viewSeq) toast('测速失败：' + err);
     } finally {
       if (seq !== viewSeq) return;
       $('#bench').textContent = '⚡ 测速';
@@ -1646,9 +1785,18 @@ async function renderSettings() {
   // 任何对源的改动都必须立即写盘。
   // 之前只有点「保存设置」才落库，导致删除/勾选/编辑后切页面全部回滚，
   // 用户以为删除功能是坏的。
+  // 持久化期间冻结这两组操作，防止连点删除使用已经偏移的行号。
+  const groups = ['#srcs','#parses'].map(id => $(id).closest('.setting-group'));
+  async function writeLists(job) {
+    if (groups[0].inert) throw new Error('正在保存，请稍候');
+    groups.forEach(group => { group.inert = true; });
+    try { return await writeSettings(job); }
+    finally { groups.forEach(group => { group.inert = false; }); }
+  }
+
   async function commitSources(next) {
     const sources = next.map((x,weight) => ({...x,weight}));
-    await invoke('set_sources', {sources});
+    await writeLists(() => invoke('set_sources', {sources}));
     STATE.sources = sources;
     srcList = sources.map(x => ({...x}));
     sourceCount();
@@ -1668,7 +1816,7 @@ async function renderSettings() {
   async function persistParses() {
     const parses = parseList.map(x => ({ ...x }));
     try {
-      await invoke('set_parses', { parses });
+      await writeLists(() => invoke('set_parses', { parses }));
       STATE.parses = parses;
       return true;
     } catch (err) {
@@ -1684,6 +1832,7 @@ async function renderSettings() {
   let onlyOn = false;
 
   function renderSrcList() {
+    if (seq !== viewSeq) return;
     const box = $('#srcs');
     if (!box) return;
     const kw = srcFilter.trim().toLowerCase();
@@ -1693,8 +1842,10 @@ async function renderSettings() {
       return (x.name + ' ' + (x.label || '') + ' ' + x.api).toLowerCase().includes(kw);
     });
     $('#src-total').textContent = srcList.length + ' 个';
+    $('#bench').hidden = !srcList.length;
+    $('#src-hint').hidden = !srcList.length;
     if (!shown.length) {
-      box.innerHTML = `<div class="empty" style="padding:26px">没有匹配的源</div>`;
+      box.innerHTML = `<div class="empty" style="padding:26px">${srcList.length ? '没有匹配的源' : '暂无视频源。请点击「新增」或导入自己的 TVBox 配置。'}</div>`;
       return;
     }
     box.innerHTML = shown.map(x => {
@@ -1723,6 +1874,7 @@ async function renderSettings() {
       persistSources();
     });
     $$('#srcs [data-rm]').forEach(b => b.onclick = async () => {
+      if (groups[0].inert || !b.isConnected) return;
       const i = +b.dataset.rm;
       const nm = srcList[i].label || srcList[i].name;
       if (!confirm(`删除源「${nm}」？`)) return;
@@ -1779,11 +1931,12 @@ async function renderSettings() {
   }
 
   function renderParseList() {
+    if (seq !== viewSeq) return;
     const box = $('#parses');
     if (!box) return;
     if (!parseList.length) {
       box.innerHTML = `<div class="empty" style="padding:22px">还没有解析接口，播放将直接使用原始地址</div>`;
-      $('#parse-total').textContent = '';
+      $('#parse-total').textContent = '0 个';
       return;
     }
     box.innerHTML = parseList.map((p, i) => `<div class="src-item parse-item">
@@ -1802,6 +1955,7 @@ async function renderSettings() {
       persistParses();
     });
     $$('#parses [data-prm]').forEach(b => b.onclick = async () => {
+      if (groups[0].inert || !b.isConnected) return;
       const i = +b.dataset.prm;
       const nm = parseList[i].name;
       if (!confirm(`删除解析接口「${nm}」？`)) return;
@@ -1826,8 +1980,7 @@ async function renderSettings() {
     $$('#parses [data-ptest]').forEach(b => b.onclick = async () => {
       const i = +b.dataset.ptest;
       const p = parseList[i];
-      const sample = prompt('输入一个 m3u8 地址用于测试：',
-        'https://vod1.maowushi.com/20261205/hlVGZslR/index.m3u8');
+      const sample = prompt('输入自己的 m3u8 地址用于测试：')?.trim();
       if (!sample) return;
       toast('测试中…');
       try {
@@ -1848,7 +2001,7 @@ async function renderSettings() {
   $('#add-parse').onclick = async () => {
     const name = prompt('接口名称：', '去广告');
     if (name === null) return;
-    const tpl = prompt('URL 模板（用 {url} 占位）：', 'http://192.168.68.100:1231/m3u8api/index.php?url={url}');
+    const tpl = prompt('URL 模板（用 {url} 占位）：');
     if (!tpl) return;
     if (!tpl.includes('{url}')) { toast('模板必须包含 {url}'); return; }
     parseList.push({ name: name.trim() || '未命名', template: tpl.trim(), enabled: true, weight: parseList.length });
@@ -1865,19 +2018,35 @@ async function renderSettings() {
     inp.onchange = async () => {
       const f = inp.files && inp.files[0];
       if (!f) return;
-      const text = await f.text();
-      await doImport(text, f.name);
+      try {
+        const text = await f.text();
+        if (seq === viewSeq) await doImport(text, f.name);
+      } catch (err) { toast('读取文件失败：' + err); }
     };
     inp.click();
-    // 同时提供粘贴入口（无文件时）
-    setTimeout(() => {
-      if (!document.body.contains(inp)) return;
-    }, 100);
+
   };
 
   async function doImport(text, from) {
     try {
-      const rep = await invoke('import_tvbox', { text });
+      const rep = await writeLists(async () => {
+        const report = await invoke('import_tvbox', {text});
+        // 导入已写盘；列表刷新前不能再用旧下标保存，否则会覆盖刚导入的源。
+        try { syncLists(await invoke('get_state')); }
+        catch (err) {
+          if (seq === viewSeq) {
+            toast('导入已保存，刷新失败，正在重新读取：' + err);
+            void renderSettings();
+          }
+          return null;
+        }
+        return report;
+      });
+      if (!rep || seq !== viewSeq) return;
+      srcList = STATE.sources.map(x => ({ ...x }));
+      parseList = STATE.parses.map(x => ({ ...x }));
+      renderSrcList();
+      renderParseList();
       const lines = [`新增 ${rep.added} 个源，跳过 ${rep.skipped} 个`,
         rep.parses_added ? `，导入 ${rep.parses_added} 个解析接口` : ''];
       let msg = lines.join('') + (from ? `\n来源：${from}` : '');
@@ -1886,17 +2055,8 @@ async function renderSettings() {
         if (rep.messages.length > 10) msg += `\n…还有 ${rep.messages.length - 10} 条`;
       }
       alert(msg);
-      // 重新载入
-      const ns = await invoke('get_state');
-      STATE.sources = ns.sources;
-      STATE.parses = ns.parses || [];
-      sourceCount();
-      srcList = ns.sources.map(x => ({ ...x }));
-      parseList = (ns.parses || []).map(x => ({ ...x }));
-      renderSrcList();
-      renderParseList();
     } catch (e) {
-      alert('导入失败：' + e);
+      if (seq === viewSeq) alert('导入失败：' + e);
     }
   }
 
@@ -1923,7 +2083,7 @@ function nav(v) {
   currentView = v;
   window.scrollTo(0, 0);
   $$('nav button').forEach(b => b.classList.toggle('active', b.dataset.nav === v));
-  ({home:renderHome, cat:renderCat, search:renderSearch, history:renderHistory, fav:renderFav, settings:renderSettings})[v]();
+  return ({home:renderHome, cat:renderCat, search:renderSearch, history:renderHistory, fav:renderFav, settings:renderSettings})[v]();
 }
 
 // ---------- 初始化 ----------
@@ -1947,13 +2107,17 @@ function closePlayer() {
   hideStage();
   const vol = $('#video').volume;
   if (vol > 0 && vol !== STATE.settings.volume) {
-    invoke('set_volume', { volume: vol }).then(() => { STATE.settings.volume = vol; })
+    writeSettings(async () => {
+      await invoke('set_volume', {volume: vol});
+      STATE.settings.volume = vol;
+    })
       .catch(err => toast('音量保存失败：' + err));
   }
   const focus = returnFocus;
   library.ready().then(() => {
     if (playerCtx) return;
     if (currentView === 'history') renderHistory();
+    if (currentView === 'detail') refreshResume();
     if (currentView === 'home') renderContinue();
     if (focus?.isConnected) focus.focus({ preventScroll:true });
   });
@@ -1964,8 +2128,9 @@ $('#p-back').onclick = closePlayer;
 $('#stage-msg').onclick = () => {
   if (!$('#stage-msg').classList.contains('tappable')) return;
   const v = $('#video');
-  v.play().then(() => hideStage()).catch(err => {
-    showStage('播放失败：' + (err.message || err.name), false);
+  const seq = playSeq;
+  v.play().then(() => { if (seq === playSeq) hideStage(); }).catch(err => {
+    if (seq === playSeq) showStage('播放失败：' + (err.message || err.name), false);
   });
 };
 // ESC 也能退出播放器（全屏观看时的自然操作）
@@ -2003,7 +2168,8 @@ document.addEventListener('keydown', e => {
     closePlayer();
     return;
   }
-  if (!e.ctrlKey && !e.altKey && !e.metaKey && (e.key === '[' || e.key === ']')) {
+  if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  if (e.key === '[' || e.key === ']') {
     e.preventDefault();
     if (!e.repeat) episodeControls.step(e.key === '[' ? -1 : 1);
     return;
@@ -2015,7 +2181,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   const step = (n) => {
-    if (!v.duration) return;
+    if (!Number.isFinite(v.duration) || v.duration <= 0) return;
     v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + n));
     plShowCtrl(true);
     toast(`${n > 0 ? '快进' : '快退'} ${Math.abs(n)} 秒`);
@@ -2035,11 +2201,11 @@ document.addEventListener('keydown', e => {
       toast(`音量 ${Math.round(v.volume * 100)}%`); break;
     case 'f': case 'F': plToggleFullscreen(); break;
     case 'w': case 'W': $('#pl-webfs').click(); break;
-    case 'm': case 'M': v.muted = !v.muted; plUpdateVol(); break;
+    case 'm': case 'M': toggleMute(); break;
     case 'p': case 'P': $('#pl-pip').click(); break;
     default:
       // 数字键 0-9 按百分比跳转（0 = 开头，9 = 90%）
-      if (/^[0-9]$/.test(e.key) && v.duration) {
+      if (/^[0-9]$/.test(e.key) && Number.isFinite(v.duration) && v.duration > 0) {
         v.currentTime = v.duration * (+e.key / 10);
         toast(`跳到 ${e.key}0%`);
       }
@@ -2092,14 +2258,4 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) saveP
     plUpdateVol();
   } catch {}
   nav('home');
-  // 自测模式：自动打开首部影片详情，便于无交互截图验证真实管线
-  if (window.__UZLITE_DEMO__) {
-    setTimeout(async () => {
-      const items = await invoke('home');
-      if (items.length) {
-        window.__DEMO_DATA__ = items;
-        openDetail(items[0]);
-      }
-    }, 250);
-  }
 })();

@@ -9,20 +9,23 @@ use std::{
     fs::File,
     path::PathBuf,
     sync::{
-        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Progress {
     pub done: usize,
     pub bytes: u64,
+    // 只保留正在接收的分片；其他预加载任务的流量不能掩盖当前片卡住。
+    pub last_rx: HashMap<usize, Instant>,
     pub active: usize,
     pub finished: bool,
     pub failed: HashSet<usize>,
+    pub retryable: HashMap<usize, String>,
 }
 
 struct Folder(PathBuf);
@@ -46,13 +49,23 @@ impl Media {
     pub fn update<T>(&self, f: impl FnOnce(&mut Progress) -> T) -> T {
         f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()))
     }
+    pub fn last_rx(&self, index: usize) -> Option<Instant> {
+        self.update(|p| p.last_rx.get(&index).copied())
+    }
     pub fn notify(&self) {
         self.changed.send_replace(());
     }
 }
 
+#[derive(Default, serde::Deserialize)]
+pub struct SupportUrls {
+    keys: Vec<String>,
+    inits: Vec<String>,
+}
+
 struct Session {
     media: Arc<Media>,
+    support: SupportUrls,
     focus: watch::Sender<usize>,
     job: JoinHandle<()>,
 }
@@ -105,8 +118,18 @@ fn create(total: usize) -> std::io::Result<(String, Arc<Media>)> {
 }
 
 #[tauri::command]
-pub async fn seg_begin(urls: Vec<String>, start: usize) -> Result<String, String> {
+pub async fn seg_begin(
+    urls: Vec<String>,
+    start: usize,
+    support: Option<SupportUrls>,
+) -> Result<String, String> {
     manifest::validate(&urls, start)?;
+    let support = support.unwrap_or_default();
+    for list in [&support.keys, &support.inits] {
+        if !list.is_empty() {
+            manifest::validate(list, 0)?;
+        }
+    }
     let total = urls.len();
     let (id, media) = tokio::task::spawn_blocking(move || create(total))
         .await
@@ -118,7 +141,15 @@ pub async fn seg_begin(urls: Vec<String>, start: usize) -> Result<String, String
         return Err("已有播放任务".into());
     }
     let job = tokio::spawn(download::run(media.clone(), urls, start, receiver));
-    sessions.insert(id.clone(), Arc::new(Session { media, focus, job }));
+    sessions.insert(
+        id.clone(),
+        Arc::new(Session {
+            media,
+            support,
+            focus,
+            job,
+        }),
+    );
     Ok(id)
 }
 
@@ -148,6 +179,12 @@ pub fn seg_prioritize(id: String, sn: usize) {
     }
 }
 
+// 没有进展仍按 3.2 秒回源。持续下载允许适度延长，但不能无限等待滴流。
+fn read_deadline(start: Instant, last_rx: Option<Instant>) -> Instant {
+    let idle = Duration::from_millis(3200);
+    (last_rx.unwrap_or(start).max(start) + idle).min(start + Duration::from_secs(9))
+}
+
 async fn read_piece(id: &str, index: usize, preview: bool) -> Option<Vec<u8>> {
     let s = get_session(id)?;
     let media = s.media.clone();
@@ -163,25 +200,59 @@ async fn read_piece(id: &str, index: usize, preview: bool) -> Option<Vec<u8>> {
     }
     drop(s);
     // 只有主播放器能插队。若服务器卡住，则让原生加载器独立补救。
-    let wait = async {
-        while !media.store.has(index as u64) {
-            if preview || media.update(|p| p.finished || p.failed.contains(&index)) {
-                return None;
-            }
-            changes.changed().await.ok()?;
+    let start = Instant::now();
+    while !media.store.has(index as u64) {
+        if preview || media.update(|p| p.finished || p.failed.contains(&index)) {
+            return None;
         }
-        Some(())
-    };
-    tokio::time::timeout(Duration::from_millis(3200), wait)
-        .await
-        .ok()??;
+        let deadline = read_deadline(start, media.last_rx(index));
+        if Instant::now() >= deadline {
+            return None;
+        }
+        // 分片完成或会话停止会唤醒；超时再检查本片最近收包时间，无需逐包唤醒。
+        if let Ok(changed) = tokio::time::timeout_at(deadline, changes.changed()).await {
+            changed.ok()?;
+        }
+    }
     tokio::task::spawn_blocking(move || media.store.get(index as u64))
         .await
         .ok()?
 }
 
+// 仅接受本会话播放清单已登记的地址；解析失败、切集或超时时交回原播放器。
 #[tauri::command]
-pub async fn seg_get(session: String, sn: usize, preview: Option<bool>) -> tauri::ipc::Response {
+pub async fn seg_support(session: String, url: String, key: bool) -> tauri::ipc::Response {
+    let allowed = get_session(&session).is_some_and(|s| {
+        let list = if key {
+            &s.support.keys
+        } else {
+            &s.support.inits
+        };
+        list.contains(&url)
+    });
+    let bytes = if allowed {
+        download::support(&url, key)
+            .await
+            .filter(|_| get_session(&session).is_some())
+    } else {
+        None
+    };
+    tauri::ipc::Response::new(bytes.unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn seg_get(
+    session: String,
+    sn: usize,
+    preview: Option<bool>,
+    repair: Option<bool>,
+) -> tauri::ipc::Response {
+    if repair == Some(true) && !preview.unwrap_or(false) {
+        let media = get_session(&session).map(|s| s.media.clone());
+        if let Some(media) = media {
+            download::repair(&media, sn).await;
+        }
+    }
     tauri::ipc::Response::new(
         read_piece(&session, sn, preview.unwrap_or(false))
             .await
@@ -287,5 +358,18 @@ mod tests {
     #[test]
     fn end_unknown_session_is_noop() {
         session_end("no-such");
+    }
+
+    #[test]
+    fn slow_piece_wait_is_bounded_and_old_progress_cannot_shorten_it() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        assert_eq!(read_deadline(start, None), ms(3200));
+        assert_eq!(
+            read_deadline(start, Some(start - Duration::from_secs(1))),
+            ms(3200)
+        );
+        assert_eq!(read_deadline(start, Some(ms(3000))), ms(6200));
+        assert_eq!(read_deadline(start, Some(ms(8800))), ms(9000));
     }
 }

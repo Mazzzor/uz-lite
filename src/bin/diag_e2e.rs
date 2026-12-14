@@ -47,7 +47,7 @@ async fn main() {
     let t = Instant::now();
     let s2 = vod::search(&srcs, "复仇者联盟").await;
     println!("{} 条 · {}ms", s2.len(), t.elapsed().as_millis());
-    println!("  已拉黑的不支持搜索源：{:?}", vod::search_unsupported());
+    println!("  已拉黑的不支持搜索源：{:?}", vod::search_unsupported(&srcs));
 
     println!("\n=== 5. 详情 + 播放线路 ===");
     if let Some(f) = s.first() {

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Interface contract stored per source. Old state files omit the field.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFormat {
     #[default]
@@ -243,31 +243,83 @@ fn is_zero_or_empty(v: &serde_json::Value) -> bool {
 pub struct Vod {
     #[serde(rename = "vod_id", default)]
     pub vod_id: serde_json::Value,
-    #[serde(rename = "vod_name", default)]
+    #[serde(
+        rename = "vod_name",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_name: String,
-    #[serde(rename = "vod_pic", default)]
+    #[serde(
+        rename = "vod_pic",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_pic: String,
-    #[serde(rename = "vod_remarks", default)]
+    #[serde(
+        rename = "vod_remarks",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_remarks: String,
-    #[serde(rename = "type_name", default)]
+    #[serde(
+        rename = "type_name",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub type_name: String,
-    #[serde(rename = "vod_year", default)]
+    #[serde(
+        rename = "vod_year",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_year: String,
-    #[serde(rename = "vod_area", default)]
+    #[serde(
+        rename = "vod_area",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_area: String,
-    #[serde(rename = "vod_lang", default)]
+    #[serde(
+        rename = "vod_lang",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_lang: String,
-    #[serde(rename = "vod_director", default)]
+    #[serde(
+        rename = "vod_director",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_director: String,
-    #[serde(rename = "vod_actor", default)]
+    #[serde(
+        rename = "vod_actor",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_actor: String,
-    #[serde(rename = "vod_content", default)]
+    #[serde(
+        rename = "vod_content",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_content: String,
-    #[serde(rename = "vod_play_from", default)]
+    #[serde(
+        rename = "vod_play_from",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_play_from: String,
-    #[serde(rename = "vod_play_url", default)]
+    #[serde(
+        rename = "vod_play_url",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_play_url: String,
-    #[serde(rename = "vod_douban_score", default)]
+    #[serde(
+        rename = "vod_douban_score",
+        default,
+        deserialize_with = "crate::parse::owned_text"
+    )]
     pub vod_douban_score: String,
 }
 
@@ -382,7 +434,8 @@ impl Default for Settings {
 }
 
 /// 应用状态（序列化到本地 JSON，替代原版的 Isar+ObjectBox 双数据库）
-#[derive(Clone, Serialize, Deserialize, Debug)]
+/// 默认不捆绑任何视频源、解析接口、影片或历史，已保存的配置按原值读取。
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct AppState {
     pub sources: Vec<Source>,
     pub favorites: Vec<Record>,
@@ -393,27 +446,32 @@ pub struct AppState {
     pub parses: Vec<ParseApi>,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        AppState {
-            // 2026-12-13 实测存活源（scan_src3 + check_search 双重验证）：
-            // HTTP200 + 可解析 + 有封面 + 支持 wd 搜索。详见 SOURCES.md
-            sources: vec![
-                Source::new("360", "http://360zyzz.com/api.php/provide/vod"),
-                Source::new("360zy", "https://360zy.com/api.php/provide/vod"),
-                Source::new("hhzy", "https://hhzyapi.com/api.php/provide/vod"),
-                Source::new("百度云", "https://api.apibdzy.com/api.php/provide/vod"),
-                // 以下两个源列表/详情正常，但忽略 wd 参数返回全量，
-                // 搜索时会被 vod::search 的本地校验自动剔除并拉黑。
-                Source::new("最大", "https://api.zuidapi.com/api.php/provide/vod"),
-                Source::new("wujin", "https://api.wujinapi.com/api.php/provide/vod"),
-            ],
-            favorites: vec![],
-            history: vec![],
-            settings: Settings::default(),
-            // 解析接口默认留空：用户没配就用直链，不擅自把流量转发到第三方
-            parses: vec![],
-        }
+#[cfg(test)]
+mod source_defaults {
+    use super::*;
+
+    #[test]
+    fn clean_install_and_export_are_empty() {
+        let state = AppState::default();
+        assert!(state.sources.is_empty() && state.parses.is_empty());
+        assert!(state.history.is_empty() && state.favorites.is_empty());
+        assert!(state.settings.auto_next);
+        let exported = crate::tvbox::export_tvbox(&state);
+        let config = crate::tvbox::parse_tvbox(&exported).unwrap();
+        assert!(config.sites.is_empty() && config.parses.is_empty());
+    }
+
+    #[test]
+    fn saved_sources_are_not_reset_or_repopulated() {
+        let mut state = AppState::default();
+        state.sources.push(Source::new("mine", "https://example.invalid/vod"));
+        let json = serde_json::to_vec(&state).unwrap();
+        let mut restored: AppState = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored.sources.len(), 1);
+        assert_eq!(restored.sources[0].name, "mine");
+        restored.sources.clear();
+        let json = serde_json::to_vec(&restored).unwrap();
+        assert!(serde_json::from_slice::<AppState>(&json).unwrap().sources.is_empty());
     }
 }
 
