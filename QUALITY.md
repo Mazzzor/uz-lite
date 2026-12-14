@@ -578,3 +578,34 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 - 桌面回归 mixed_audit：使用临时目录、同地址同编号 JSON/XML 测试源、合成视频。禁用源后从收藏、详情、播放入口访问时接口请求数须为零。测试重复编辑、旧标识关联保护、重新启用后核对片名、导出再导入保留两种格式。
 - 使用带旧参数和保留参数的地址，断言首页请求只包含当前操作参数和保留参数。正常条目混入 null 或布尔海报字段时保留可用影片；JSON msg 明确关闭搜索时仅暂停该源搜索。
 - 单元测试 94 项、Chrome 本地交互测试 78 项通过。未对用户个人数据运行测试。旧版已串片的记录缺少原始源地址，不能自动推断并修复。
+## 1.8.15（2026-12-15）｜在线更新（GitHub Releases）
+
+### 需求
+
+在 1.8.14 基础上加「在线更新」：应用自己查 GitHub 上的最新版本，发现新版本可下载并更新，不依赖手动下载替换 exe。
+
+### 实现
+
+| 环节 | 位置 | 说明 |
+|---|---|---|
+| 查版本 | `src/update.rs` `check()` / `parse_release()` | `GET https://api.github.com/repos/Mazzzor/uz-lite/releases/latest`，走 `net::channels_for` 的代理/直连双通道（与视频源同一条链路，不读环境变量）；取 `tag_name` 去 `v` 前缀与 `CARGO_PKG_VERSION` 做 semver 比较；从 `assets` 里优先挑名字含版本号的 `.exe`，从说明里提取 32 位十六进制 MD5 |
+| 下载 | `src/update.rs` `download()` | 流式 `Response::chunk()` 写到 `%LOCALAPPDATA%\UZLite\update\`；进度写全局 `DlState`（phase/downloaded/total），前端轮询 `update_download_state`；校验：大小（附件 size）、MD5（说明里有就查）、PE 头 `MZ` 与文件名白名单（防路径穿越）；失败删残片并换下一条通道重试 |
+| 自替换 | `src/main.rs` `update_apply()` + `apply_script()` | 运行中的 exe 不能被覆盖：生成 `apply.cmd`（`copy /Y` 重试最多 15 次、间隔约 1 秒，成功则 `start` 原路径；当前目录不可写则兜底 `start` 更新目录里的新版本），以 `CREATE_NO_WINDOW` 拉起批处理，应用 600ms 后 `app.exit(0)`；路径里的 `%` 转义成 `%%` |
+| 接口 | `src/main.rs` | `update_check` / `update_download` / `update_download_state` / `update_apply`；`Settings` 新增 `update_auto`（serde default = true，旧配置兼容） |
+| 界面 | `frontend/app.js` / `index.html` / `style.css` | 顶栏新增 `↑ 版本号` 徽标（仅发现新版时显示，点击进设置）；设置页新增「关于与更新」：当前版本、「检查更新」、启动自动检查开关、更新面板（版本号 / 日期 / Release 说明 / 文件大小 / 下载进度条 / 「立即重启并更新」）；自动检查为静默请求，失败不提示、不阻塞首页 |
+| 诊断 | `src/bin/updcheck.rs` | `cargo run --bin updcheck -- --download` 直接走一遍查询 + 下载 + 校验，便于排查 |
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| Rust 单测 | 99 库测试 + 2 主程序测试通过（新增 update 6 项：MD5 标准向量、semver 比较、说明里提 MD5、Release JSON 解析与附件挑选、坏 JSON 不误报更新、附件名白名单；主程序 1 项批处理脚本文本） |
+| 交互测试 | `tests/ux_flow.py` 82 项通过（新增 4 项：检查 → 显示说明与大小 → 下载 → 重启并更新的完整点击链、已是最新、检查失败的降级显示、自动检查开关随设置保存） |
+| 实测（发布后） | 见下方「交付前实测」补记 |
+
+### 取舍
+
+- 只信任 `https://` 下载地址、纯 ASCII 且以 `.exe` 结尾的附件名；MD5 来自 Release 说明（与发布流程里记录的一致），说明没写则退化为大小 + PE 头校验，不阻断更新。
+- 自替换交给一个带重试上限的批处理脚本，而不是在进程内重命名自身：运行中的 exe 无法删除，脚本等进程退出后复制；失败时不会把用户卡在「程序已退出但没有新版本」——兜底直接启动已校验的新 exe（位于 update 目录）。
+- 自动检查只在启动时向 `api.github.com` 取一次版本信息，可关闭；不上传任何本地数据，也不在空配置时请求任何影视资源。
+- 该功能不做增量更新（每次完整下载约 3.5MB exe），也不支持回退到旧版本。

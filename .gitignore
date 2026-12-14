@@ -14,6 +14,7 @@
 !/dist/UZLite-1.8.12.exe
 !/dist/UZLite-1.8.13.exe
 !/dist/UZLite-1.8.14.exe
+!/dist/UZLite-1.8.15.exe
 
 # 诊断截图（每次跑 UI 测试都会生成一批）
 /shots/

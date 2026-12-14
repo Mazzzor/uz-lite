@@ -37,7 +37,10 @@ case "set_auto_next":state.settings.auto_next=args.enabled;return;
 case "import_tvbox":state.sources.push({name:'second',api:'https://demo.invalid',enabled:true});return {added:1,skipped:0};
 case "set_sources":if(window.rejectSave)throw Error('磁盘不可写');state.sources=structuredClone(args.sources);return;
 case "storage_error":case "set_volume":case "imgcache_clear":case "reorder_sources":case "set_parses":
-case "update_progress":return;
+case "update_progress":case "update_apply":return;
+case "version":return "1.8.15";
+case "update_check":return {current:"1.8.15",latest:"1.8.15",has_update:false,notes:"",html_url:"",published_at:"",asset_name:"",asset_url:"",asset_size:0,asset_md5:null};
+case "update_download_state":return {phase:"idle",downloaded:0,total:0,message:""};
 default:throw Error('unexpected command: '+cmd);
 }}};
 // Control media timing without downloading or decoding real video.
@@ -1066,6 +1069,73 @@ class Flows(unittest.TestCase):
         self.click(".list-row .info")
         self.assertFalse(self.js("document.querySelector('#video').src"))
         self.assertIn("手动选集",self.p.inner_text("#stage-text"))
+
+    # ---------- 在线更新 ----------
+    UPDATE = (
+        "window.route={"
+        "update_check:()=>({current:'1.8.15',latest:'1.8.16',has_update:true,"
+        "notes:'## 修复\\\\n- 示例条目',html_url:'https://github.com/Mazzzor/uz-lite/releases/tag/v1.8.16',"
+        "published_at:'2026-12-15T03:00:00Z',asset_name:'UZLite-1.8.16.exe',"
+        "asset_url:'https://github.com/Mazzzor/uz-lite/releases/download/v1.8.16/UZLite-1.8.16.exe',"
+        "asset_size:3635200,asset_md5:'0123456789abcdef0123456789abcdef'}),"
+        "update_download:(a)=>'C:/tmp/'+a.name,"
+        "update_download_state:()=>({phase:'ready',downloaded:3635200,total:3635200,message:''})"
+        "}"
+    )
+
+    def test_update_check_download_and_apply(self):
+        p = self.p
+        self.js(self.UPDATE)
+        self.nav("settings")
+        self.assertIn("1.8.15", p.inner_text("#ver-now"))
+        self.click("#upd-check")
+        p.wait_for_selector("#upd-go")
+        box = p.inner_text("#upd-box")
+        self.assertIn("1.8.16", box)
+        self.assertIn("示例条目", box)
+        self.assertIn("3.5 MB", box)
+        # 顶栏徽标同步出现
+        self.assertFalse(self.js("document.querySelector('#upd-badge').hidden"))
+        self.assertIn("1.8.16", p.inner_text("#upd-badge"))
+        self.click("#upd-go")
+        p.wait_for_selector("#upd-apply")
+        self.assertIn("校验完成", p.inner_text("#upd-state"))
+        self.click("#upd-apply")
+        p.wait_for_function("calls.some(([c])=>c==='update_apply')")
+        arg = self.js("calls.find(([c])=>c==='update_apply')[1]")
+        self.assertEqual(arg, {"path": "C:/tmp/UZLite-1.8.16.exe"})
+        dl = self.js("calls.find(([c])=>c==='update_download')[1]")
+        self.assertEqual(dl["md5"], "0123456789abcdef0123456789abcdef")
+        self.assertEqual(dl["size"], 3635200)
+        # 触发更新后徽标收起
+        self.assertTrue(self.js("document.querySelector('#upd-badge').hidden"))
+
+    def test_update_check_when_up_to_date(self):
+        p = self.p
+        self.nav("settings")
+        self.click("#upd-check")
+        p.wait_for_function("document.querySelector('#upd-box').innerText.includes('最新')")
+        self.assertIn("已是最新版本", p.inner_text("#upd-box"))
+        self.assertTrue(self.js("document.querySelector('#upd-badge').hidden"))
+
+    def test_update_check_failure_is_shown_not_thrown(self):
+        p = self.p
+        self.js("window.route={update_check:()=>{throw new Error('无网络')}}")
+        self.nav("settings")
+        self.click("#upd-check")
+        p.wait_for_function("document.querySelector('#upd-box').innerText.includes('检查失败')")
+        self.assertIn("无网络", p.inner_text("#upd-box"))
+
+    def test_update_auto_toggle_saved_with_preferences(self):
+        p = self.p
+        self.js("state.settings.update_auto=true")
+        self.nav("settings")
+        self.assertTrue(self.js("document.querySelector('#upd-auto').checked"))
+        self.click("#upd-auto")
+        p.wait_for_function("calls.some(([c,a])=>c==='set_settings'&&a.s.update_auto===false)")
+        saved = self.js("calls.filter(([c])=>c==='set_settings').pop()[1].s")
+        # 旧版配置文件没有该字段时按开启处理
+        self.assertIn("update_auto", saved)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

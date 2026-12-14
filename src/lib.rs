@@ -10,5 +10,6 @@ pub mod parseapi;
 pub mod segfast;
 pub mod store;
 pub mod tvbox;
+pub mod update;
 pub mod vod;
 pub mod xmlapi;

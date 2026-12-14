@@ -1581,6 +1581,97 @@ function renderFav() {
   hydrateCovers($('#view'));
 }
 
+// ---------- 在线更新（查询 GitHub 最新 Release） ----------
+let UPDATE = null;
+
+function fmtUpdateSize(n) {
+  if (!n) return '';
+  return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+
+function setUpdateBadge(info) {
+  const badge = $('#upd-badge');
+  if (!badge) return;
+  const show = !!(info && info.has_update);
+  badge.hidden = !show;
+  if (show) {
+    badge.textContent = '↑ ' + info.latest;
+    badge.title = '发现新版本 ' + info.latest + '，点击到设置里更新';
+  }
+}
+
+// 返回 {…更新信息} 或 {error}，不抛异常：启动时的静默检查不该打断任何流程。
+async function checkUpdate() {
+  try {
+    const info = await invoke('update_check');
+    UPDATE = { info };
+    setUpdateBadge(info);
+    return info;
+  } catch (e) {
+    return { error: String(e) };
+  }
+}
+
+async function startUpdate(info) {
+  const box = $('#upd-box');
+  if (!box) return;
+  const go = $('#upd-go');
+  if (!info.asset_url) {
+    box.insertAdjacentHTML('beforeend', '<div class="upd-line bad">该版本没有可下载的 exe 附件</div>');
+    return;
+  }
+  if (go) go.disabled = true;
+  box.insertAdjacentHTML('beforeend',
+    `<div class="upd-line" id="upd-state">正在连接下载源…</div>
+     <div class="upd-bar"><i id="upd-fill"></i></div>`);
+  const timer = setInterval(async () => {
+    try {
+      const st = await invoke('update_download_state');
+      const line = $('#upd-state');
+      const fill = $('#upd-fill');
+      if (!line || !fill) return;
+      const total = st.total || 0;
+      const pct = total ? Math.min(100, st.downloaded / total * 100) : 0;
+      fill.style.width = pct.toFixed(1) + '%';
+      if (st.phase === 'verifying') line.textContent = `已下载 ${fmtUpdateSize(st.downloaded)}，正在校验…`;
+      else if (st.phase === 'downloading') line.textContent = `正在下载 ${fmtUpdateSize(st.downloaded)}${total ? ' / ' + fmtUpdateSize(total) : ''}`;
+    } catch {}
+  }, 300);
+  let path = '';
+  try {
+    path = await invoke('update_download', {
+      url: info.asset_url, name: info.asset_name,
+      size: info.asset_size || 0, md5: info.asset_md5 || null,
+    });
+  } catch (e) {
+    clearInterval(timer);
+    const line = $('#upd-state');
+    if (line) { line.className = 'upd-line bad'; line.textContent = '下载失败：' + e; }
+    if (go) go.disabled = false;
+    return;
+  }
+  clearInterval(timer);
+  const fill = $('#upd-fill');
+  if (fill) fill.style.width = '100%';
+  const line = $('#upd-state');
+  if (line) { line.className = 'upd-line ok'; line.textContent = '下载并校验完成，重启后生效'; }
+  box.insertAdjacentHTML('beforeend',
+    '<div class="upd-actions"><button class="mini" id="upd-apply">立即重启并更新</button></div>');
+  $('#upd-apply').onclick = async () => {
+    try {
+      const l = $('#upd-state');
+      if (l) l.textContent = '正在重启并更新…';
+      await invoke('update_apply', { path });
+      setUpdateBadge(null);
+      toast('正在重启以完成更新…');
+    } catch (e) {
+      const l = $('#upd-state');
+      if (l) { l.className = 'upd-line bad'; l.textContent = '无法自动重启：' + e; }
+      toast('更新失败：' + e);
+    }
+  };
+}
+
 async function renderSettings() {
   const seq = viewSeq;
   $('#view').innerHTML = '<div class="empty">正在读取设置…</div>';
@@ -1644,6 +1735,13 @@ async function renderSettings() {
       <div id="parses"></div>
     </div>
 
+    <div class="setting-group"><h3>关于与更新</h3>
+      <div class="setting-row"><label>当前版本<span class="hint" id="ver-now">读取中…</span></label>
+        <button class="mini" id="upd-check">检查更新</button></div>
+      <div class="setting-row"><label>启动时自动检查更新<span class="hint">只向 GitHub 查询版本号与说明，不上传本地数据</span></label>
+        <input type="checkbox" id="upd-auto" ${cfg.update_auto !== false ? 'checked' : ''}></div>
+      <div id="upd-box" class="upd-box" hidden></div>
+    </div>
     <div class="setting-group"><h3>缓存</h3>
       <div class="setting-row"><label>封面图缓存<span class="hint" id="imgc">读取中…</span></label>
         <button id="clr-img" style="padding:8px 16px;border:1px solid var(--line);border-radius:8px;background:var(--card)">清空</button></div>
@@ -1716,6 +1814,42 @@ async function renderSettings() {
     } catch (e) { toast('清除失败：' + e); }
   };
 
+  // 关于与更新：版本号 + 手动检查 + 下载/重启
+  (async () => {
+    try {
+      const v = await invoke('version');
+      if (seq === viewSeq && $('#ver-now')) $('#ver-now').textContent = 'UZ Lite ' + v;
+    } catch { if (seq === viewSeq && $('#ver-now')) $('#ver-now').textContent = '未知'; }
+  })();
+  const updBox = $('#upd-box');
+  const updRender = (info) => {
+    if (!updBox) return;
+    updBox.hidden = false;
+    if (info.error) {
+      updBox.innerHTML = `<div class="upd-line bad">检查失败：${esc(info.error)}</div>`;
+      return;
+    }
+    if (!info.has_update) {
+      updBox.innerHTML = `<div class="upd-line ok">已是最新版本（${esc(info.latest)}）</div>`;
+      return;
+    }
+    const when = info.published_at ? String(info.published_at).slice(0, 10) : '';
+    updBox.innerHTML = `<div class="upd-line">发现新版本 <b>${esc(info.latest)}</b>，当前 ${esc(info.current)}${when ? ' · ' + esc(when) : ''}</div>
+      <pre class="upd-notes">${esc(info.notes || '（该版本未附说明）')}</pre>
+      <div class="upd-actions"><button class="mini" id="upd-go">下载并更新</button>
+        <span class="hint">${fmtUpdateSize(info.asset_size)}</span></div>`;
+    $('#upd-go').onclick = () => startUpdate(info);
+  };
+  $('#upd-check').onclick = async () => {
+    if (!updBox) return;
+    updBox.hidden = false;
+    updBox.innerHTML = '<div class="upd-line">正在向 GitHub 查询最新版本…</div>';
+    const info = await checkUpdate();
+    if (seq !== viewSeq) return;
+    updRender(info);
+  };
+  if (UPDATE && UPDATE.info && UPDATE.info.has_update) updRender(UPDATE.info);
+
   // Each preference is independent of the source lists. Preserve newer volume changes.
   let revision = 0;
   const delay = $('#auto-delay');
@@ -1736,6 +1870,7 @@ async function renderSettings() {
       auto_next: $('#auto-next').checked, auto_next_delay: delay.valueAsNumber,
       history: $('#hist').checked, tv_mode: $('#tv').checked, font_scale: +font.value,
       block_classes: $('#blk').value.split(/[,，]/).map(x => x.trim()).filter(Boolean),
+      update_auto: $('#upd-auto').checked,
     };
     const ticket = ++revision;
     return writeSettings(async () => {
@@ -1747,7 +1882,7 @@ async function renderSettings() {
     }).catch(e => {
       if (seq !== viewSeq || ticket !== revision) return;
       const saved = STATE.settings;
-      for (const [selector, key] of [['#hist','history'],['#tv','tv_mode'],['#adf','ad_filter'],['#auto-next','auto_next']]) {
+      for (const [selector, key] of [['#hist','history'],['#tv','tv_mode'],['#adf','ad_filter'],['#auto-next','auto_next'],['#upd-auto','update_auto']]) {
         if ($(selector).checked === prefs[key]) $(selector).checked = saved[key] ?? (key === 'auto_next');
       }
       if (delay.valueAsNumber === prefs.auto_next_delay) delay.value = saved.auto_next_delay ?? 5;
@@ -2097,6 +2232,7 @@ function nav(v) {
 
 // ---------- 初始化 ----------
 $$('nav button, .brand').forEach(b => b.onclick = () => nav(b.dataset.nav));
+$('#upd-badge').onclick = () => nav('settings');
 
 // 关闭播放器：停播 + 销毁 hls + 保存进度
 function closePlayer() {
@@ -2267,4 +2403,6 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) saveP
     plUpdateVol();
   } catch {}
   nav('home');
+  // 启动时的静默检查：只在顶栏挂一个「↑ 版本号」按钮，不弹窗、不打断首页加载。
+  if (STATE.settings.update_auto !== false) checkUpdate();
 })();

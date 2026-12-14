@@ -402,6 +402,9 @@ pub struct Settings {
     /// 缺字段时反序列化会失败，整个配置被重置，那比丢一个音量严重得多。
     #[serde(default = "default_volume")]
     pub volume: f64,
+    /// 启动时自动向 GitHub 查询新版本（只读版本信息，可关闭）。
+    #[serde(default = "default_update_auto")]
+    pub update_auto: bool,
 }
 
 fn default_auto_next_delay() -> u16 {
@@ -414,6 +417,10 @@ fn default_auto_next() -> bool {
 
 fn default_volume() -> f64 {
     1.0
+}
+
+fn default_update_auto() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -429,6 +436,7 @@ impl Default for Settings {
             font_scale: 1.0,
             block_classes: vec!["广告".into()],
             volume: 1.0,
+            update_auto: true,
         }
     }
 }
