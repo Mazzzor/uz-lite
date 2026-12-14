@@ -174,7 +174,7 @@ class Flows(unittest.TestCase):
             v.dispatchEvent(new Event('ended'));
         }""")
 
-    def test_auto_next_stays_on_line_and_records_only_played_episodes(self):
+    def test_auto_next_stays_on_line_and_records_played_episodes(self):
         self.p.clock.install()
         self.play()
         self.p.select_option('#p-line','1')
@@ -448,7 +448,7 @@ class Flows(unittest.TestCase):
         self.assertTrue(self.js("loads[0].url.includes('ep5.M3U8')"))
         self.p.clock.install()
         self.click("#episodes button:first-child")
-        self.p.clock.fast_forward(16000)
+        self.p.clock.fast_forward(6000)
         self.assertTrue(self.js("loads.length===2 && loads[1].url.includes('ep1.M3U8')"))
 
     def test_open_and_remove_favorite(self):
@@ -476,9 +476,41 @@ class Flows(unittest.TestCase):
         self.click("#p-back")
         self.assertFalse(self.js("calls.some(([c])=>['add_history','update_progress'].includes(c))"))
 
-    def test_no_write_before_first_frame(self):
+    def test_records_play_intent_before_first_frame(self):
         self.play()
-        self.assertFalse(self.js("calls.some(([c])=>c==='add_history')"))
+        self.js("library.ready()")
+        self.assertTrue(self.js("state.history[0].key.endsWith('第5集') && state.history[0].line==='A'"))
+        self.assertAlmostEqual(self.js("state.history[0].progress"),.55)
+        self.js("""() => {
+          const v=document.querySelector('#video');
+          v.dispatchEvent(new Event('playing')); v.currentTime=300;
+          v.dispatchEvent(new Event('pause')); return library.ready()
+        }""")
+        self.assertAlmostEqual(self.js("state.history[0].progress"),.3)
+
+    def test_new_movie_recorded_when_player_opens(self):
+        self.js("STATE.history=[]")
+        self.play()
+        self.js("library.ready()")
+        self.assertTrue(self.js(
+            "state.history.length===1 && state.history[0].key==='demo|42|第1集'"
+            " && state.history[0].progress===0 && state.history[0].line==='A'"))
+
+    def test_copy_current_episode_link(self):
+        self.js("Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>{window.copied=t}},configurable:true})")
+        self.play()
+        self.click('#p-copy')
+        self.assertEqual(self.js('window.copied'), 'https://mock.invalid/ep5.mp4')
+        self.click('#episodes button:first-child')
+        self.click('#p-copy')
+        self.assertEqual(self.js('window.copied'), 'https://mock.invalid/ep1.mp4')
+
+    def test_copy_keeps_original_link_when_parser_active(self):
+        self.use_parser()
+        self.js("Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>{window.copied=t}},configurable:true})")
+        self.play()
+        self.click('#p-copy')
+        self.assertEqual(self.js('window.copied'), 'https://mock.invalid/ep5.M3U8?sig=a&b=1')
 
     def test_history_resumes_exact_episode(self):
         self.nav("history")

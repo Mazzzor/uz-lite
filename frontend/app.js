@@ -1009,6 +1009,14 @@ async function openPlayer(v, title, record = library.recent(v)) {
   $('#p-back').focus();
   $('#p-title').textContent = playerTitle;
   bindFavorite($('#p-fav'), v);
+  $('#p-copy').onclick = async () => {
+    const url = playback?.src || '';
+    if (!url) { toast('当前没有可复制的播放链接'); return; }
+    try {
+      await navigator.clipboard.writeText(url);
+      toast(/\.m3u8(\?|$)/i.test(url) ? '已复制当集 m3u8 链接' : '已复制当集播放链接');
+    } catch { toast('复制失败'); }
+  };
   const lineSel = $('#p-line');
   lineSel.replaceChildren();
   lineSel.style.display = 'none';
@@ -1067,6 +1075,10 @@ async function openPlayer(v, title, record = library.recent(v)) {
     loadLine(+lineSel.value, playback?.title || desired, value);
   };
   loadLine(first, desired, STATE.settings.history ? record?.progress : 0);
+  // 点播即记：解析接口超时回退 + 起播缓冲可能耗 5~20 秒，这期间返回/退出
+  // 也必须留下"看过"，不能等 onplaying 才写第一条历史。
+  // 只在本片首次进入播放器时记；播放器内换集仍等真正开播（避免误点覆盖续播进度）。
+  if (playback && playerCtx) library.save(playerCtx, playback.title, playback.line, playback.resume || 0);
 }
 
 function saveProgress(ended = false) {
@@ -1230,7 +1242,7 @@ async function playURL(original, title, line, resume) {
   const seq = playSeq;
   const video = $('#video');
   const position = resume ?? library.progress(playerCtx, title);
-  playback = { title, line, resume: position, started: false, savedAt: 0, last: null };
+  playback = { title, line, src: original, resume: position, started: false, savedAt: 0, last: null };
   // 换集必须清掉上一集的模糊背景，否则会残留上一个画面的残影
   const stageEl = video.closest('.stage');
   if (stageEl) { stageEl.classList.remove('pillarbox'); stageEl.style.removeProperty('--poster'); }
@@ -1275,7 +1287,7 @@ function loadMedia(original, parsed) {
 
   function fail() {
     if (seq !== playSeq) return;
-    const {title, line, started, last} = playback;
+    const {title, line, src, started, last} = playback;
     const progress = started && Number.isFinite(video.duration) && video.duration > 0
       ? video.currentTime / video.duration : last ?? position;
     stopMedia();
@@ -1283,13 +1295,14 @@ function loadMedia(original, parsed) {
       showStage('播放失败，请重新选集或切换线路', false);
       return;
     }
-    playback = {title, line, resume: progress, started: false, savedAt: 0, last: null};
+    playback = {title, line, src, resume: progress, started: false, savedAt: 0, last: null};
     toast('解析线路不可用，已切回原线路');
     loadMedia(original, null);
   }
 
   // 限制首帧等待时间，不能因为解析返回 200 就一直等待坏清单或分片。
-  playback.startupTimer = setTimeout(fail, parsed ? 15000 : 35000);
+  // 解析线路只等 5 秒：实测解析接口返回的坏清单会拖满等待时间，用户看到的是十几秒卡住后还要再缓冲一轮。
+  playback.startupTimer = setTimeout(fail, parsed ? 5000 : 35000);
   function start() {
     if (seq !== playSeq) return;
     video.play().catch(err => {

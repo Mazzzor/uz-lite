@@ -36,7 +36,7 @@
 ## 1.7.2｜解析播放与原线路回退
 
 - 对启用解析的 M3U8，桌面端读取并验证解析后的首份播放清单，主播放器和进度预览共用它。保留重定向后的地址，支持相对路径与无扩展名的动态清单。原始 MP4 直链不发送给解析服务。解析返回的临时地址不跨会话缓存。
-- 全部接口共用 10 秒解析时限。解析未成功、解析流 15 秒内未起播或报告不可恢复的错误时，自动使用原线路，不重复解析。切集、换线和退出都会取消旧播放器的回调。原线路也无法播放时提示手动换线。
+- 全部接口共用 10 秒解析时限。解析未成功、解析流 5 秒内未起播（1.8.6 起；此前为 15 秒）或报告不可恢复的错误时，自动使用原线路，不重复解析。切集、换线和退出都会取消旧播放器的回调。原线路也无法播放时提示手动换线。
 - 设置里的测试只确认接口和首份 HLS 清单，不承诺所有视频分段可用。子清单、密钥与分段仍由播放器正常请求，是否支持跨域取决于各自的服务器；未关闭浏览器安全检查。
 - 用默认接口与内置示例做了独立对照：1.7.1 在首份清单上报跨域错误，30 秒后进度仍为 0；1.7.2 经解析地址起播，视频宽度 1920，进度超过 1 秒，未回退。这是一次样例验证，不代表所有源或全片播放。
 
@@ -400,3 +400,44 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 | 通道记忆 | 百度云第 1 次 4304ms → 第 2 次 672ms；闪电 4961ms → 1915ms |
 | `verify.ps1` 全链路 | exit=0（78 passed / ux_flow 45 tests / 12 PASS / 10 PASS / seg_e2e 10 通过 0 失败） |
 | `dist/UZLite-1.8.5.exe` | md5 `d9a6263ab4130fdf09e08ecf9a1ea493`，与 `target/release/uzlite.exe` 一致 |
+
+## 1.8.6（2026-12-14）：点播即记历史 + 解析 5s 超时 + 复制当集 m3u8 链接
+
+### 用户反馈
+
+新加的视频源播放后历史页里没有该片；另需播放器右上角收藏按钮旁加一个「复制当集 m3u8 链接」按钮。
+
+### 根因（E1-E4）
+
+| ID | 位置 | 问题 |
+| --- | --- | --- |
+| E1 | `frontend/app.js`（旧）`saveProgress()` | `if (!playback?.started …) return`——`started` 只在 `video.onplaying` 置真，开播前返回/退出/解析卡顿 → 一条历史都不写 |
+| E2 | `frontend/app.js:1305`（旧 15000） | 解析线路首帧等待 15s：解析接口返回的坏清单拖满等待时间后再回退原线路重新加载。实测开启解析接口点播到真正 onplaying 需 24.1s |
+| E3 | 写入链路 | 无新源过滤：`library.save` 只看 `settings.history`，`store::add_history` → `remember` 只看 `(source,id)`（1.8.5 真实 state.json 副本复现：开播瞬间落盘 `桃花\|158896\|第01集`，7097→7373 字节） |
+| E4 | 真实数据目录 | state.json 与父目录 mtime 同为 22:27:41 → 之后无任何写入尝试；seg 根目录最后变动 22:28:07 且为空 ⇒ 不是「写了又被删」，是没走到写入 |
+
+### 改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `frontend/app.js:1078-1081` | `openPlayer` 末尾 `loadLine(...)` 之后：`if (playback && playerCtx) library.save(playerCtx, playback.title, playback.line, playback.resume \|\| 0)`——点播即记 `progress=0`。**只在本片首次进入播放器时记**，播放器内换集仍等真正开播（避免换集把已有续播进度覆盖为 0） |
+| `frontend/app.js:1245` / `:1290-1299` | `playback` 新增 `src: original` 记录原始线路；`loadMedia` 的 `fail()` 重建 `playback` 时保留 `src` |
+| `frontend/app.js:1305` | 解析线路首帧超时 `15000` → `5000`（`parsed ? 5000 : 35000`），超时 `fail()` 自动回退原线路 |
+| `frontend/app.js:1012-1019` | `#p-copy` 点击：读 `playback?.src`（原始线路，非解析后地址），`navigator.clipboard.writeText`，按 `\.m3u8` 提示「已复制当集 m3u8 链接」/「已复制当集播放链接」 |
+| `frontend/index.html:38` | 收藏按钮后新增 `<button id="p-copy" title="复制当前集播放线路的 m3u8 链接">⧉ 复制链接</button>` |
+| `tests/ux_flow.py` | `test_no_write_before_first_frame` → `test_records_play_intent_before_first_frame`；新增 `test_new_movie_recorded_when_player_opens`、`test_copy_current_episode_link`、`test_copy_keeps_original_link_when_parser_active`；解析超时用例 16000→6000；`test_auto_next_stays_on_line_and_records_played_episodes`（换集仍不提前写） |
+| `Cargo.toml` / `tauri.conf.json` / `tests/desktop_smoke.py:198` | 版本 1.8.5 → 1.8.6 |
+| `.gitignore` / `README.md` | 白名单放行 `dist/UZLite-1.8.6.exe`；两处「当前最新」与版本历史 |
+| `QUALITY.md:39` | 「解析流 5 秒内未起播」标注 1.8.6 起（此前 15 秒） |
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `verify.ps1` 全链路 | exit=0（78 passed + main 1 / ux_flow 48 tests OK / desktop_smoke 12 PASS / preload_smoke 10 PASS / seg_e2e 10 通过 0 失败） |
+| 真实配置副本探针（dist/UZLite-1.8.6.exe + 真实 `state.json` 副本，桃花源） | 点播即记 UI 0.27s / 磁盘 0.27s，写入 `桃花\|159924\|第01集`（line `thm3u8`，progress 0）；`#p-copy` 复制得到 `https://aim3u8.vip/20261214/3e6a8140ce568d9e/index.m3u8`；点播到真正 onplaying **19.9s**（原 24.1s，改善约 4s；剩余为 5s 超时后回退原线路自身的加载/缓冲时间）；播放后 history[0] 仍为该片 progress 0；无 JS 错误 |
+| `dist/UZLite-1.8.6.exe` | 3,618,304 字节，md5 `514b9f6ba20be084d3a192349e735050`，与 `target/release/uzlite.exe` 一致 |
+
+### 踩坑（测试环境）
+
+- 孤儿 `msedgewebview2` 进程持有 `com.uz.lite\EBWebView` 时，新启动报 `HRESULT 0x8007139F`、退出码 `3221226505`（`seg_e2e` 未设 `WEBVIEW2_USER_DATA_FOLDER` 故中招）。修法：杀掉命令行含 `com.uz.lite` 的 msedgewebview2 进程后重跑。
