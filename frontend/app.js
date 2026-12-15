@@ -80,6 +80,14 @@ function toast(msg) {
 
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
+// Tauri 的 invoke 失败时抛的可能是字符串，也可能是 Error；统一成一句可读的原因，
+// 让用户看到的提示能指向真正原因（HTTP 403 / 超时 / 格式不符…）而不是笼统一句话。
+function errText(e) {
+  const raw = typeof e === 'string' ? e : (e && (e.message || e.error)) || '';
+  const text = String(raw).trim();
+  return text || '未知原因';
+}
+
 // 合并同一封面的并发加载。失败不缓存，避免某次断网导致整次会话都没有海报。
 const coverCache = new Map();
 const COVER_LIMIT = 160;
@@ -1039,13 +1047,15 @@ async function openDetail(v) {
     window.scrollTo(0,y);
   };
   $('#detail-back').focus();
-  let d;
+  let d, dErr = '';
   try { d = await invoke('detail', { sourceName: v.source, id: v.id }); }
-  catch { d = null; }
+  catch (err) { d = null; dErr = errText(err); }
   if (viewSeq !== seq) return;
   if (!d) {
     const detail = $('#detail');
-    detail.innerHTML = emptyHTML('暂时无法打开这部影片，请返回重试或换源');
+    detail.innerHTML = emptyHTML(dErr
+      ? '无法打开这部影片：' + dErr
+      : '暂时无法打开这部影片，请返回重试或换源');
     if (library.favorite(v)) {
       detail.insertAdjacentHTML('beforeend','<button class="chip" id="fav-btn"></button>');
       bindFavorite($('#fav-btn'), v);
@@ -1110,7 +1120,10 @@ async function openPlayer(v, title, record = library.recent(v)) {
   showStage('正在获取播放线路…', true);
   let lines;
   try { lines = await invoke('play_lines', { sourceName: v.source, id: v.id }); }
-  catch { lines = []; }
+  catch (err) {
+    if (session === playerSeq) showStage('未获取到播放线路：' + errText(err), false);
+    return;
+  }
   if (session !== playerSeq) return;
   if (!lines.length) {
     showStage('未获取到播放线路，请返回后换源', false);
@@ -1612,64 +1625,76 @@ async function checkUpdate() {
   }
 }
 
-async function startUpdate(info) {
-  const box = $('#upd-box');
-  if (!box) return;
-  const go = $('#upd-go');
-  if (!info.asset_url) {
-    box.insertAdjacentHTML('beforeend', '<div class="upd-line bad">该版本没有可下载的 exe 附件</div>');
-    return;
+// Keep the download independent of the lifetime of the settings page.
+let updateJob = null;
+
+function paintUpdateJob() {
+  const job = updateJob;
+  const host = $('#upd-progress');
+  if (!job || !host) return;
+  const busy = job.phase === 'downloading' || job.phase === 'applying';
+  $('#upd-check').disabled = busy;
+  $('#upd-go').disabled = job.phase !== 'failed';
+  if (!host.firstElementChild) {
+    host.innerHTML = '<div id="upd-state" role="status"></div><div class="upd-bar"><i id="upd-fill"></i></div>';
   }
-  if (go) go.disabled = true;
-  box.insertAdjacentHTML('beforeend',
-    `<div class="upd-line" id="upd-state">正在连接下载源…</div>
-     <div class="upd-bar"><i id="upd-fill"></i></div>`);
+  const line = $('#upd-state');
+  line.className = 'upd-line' + (job.error ? ' bad' : job.phase === 'ready' ? ' ok' : '');
+  line.textContent = job.error || job.message;
+  $('#upd-fill').style.width = job.percent + '%';
+  if (job.phase === 'ready' && !$('#upd-apply')) {
+    host.insertAdjacentHTML('beforeend',
+      '<div class="upd-actions"><button class="mini" id="upd-apply">立即重启并更新</button></div>');
+    $('#upd-apply').onclick = () => applyUpdate(job);
+  }
+  if ($('#upd-apply')) $('#upd-apply').disabled = busy;
+}
+
+async function applyUpdate(job) {
+  if (job !== updateJob || job.phase !== 'ready') return;
+  Object.assign(job, {phase:'applying', message:'正在重启并更新…', error:''});
+  paintUpdateJob();
+  try {
+    await invoke('update_apply', {path:job.path});
+    setUpdateBadge(null);
+    toast('正在重启以完成更新…');
+  } catch (e) {
+    Object.assign(job, {phase:'ready', error:'无法自动重启：' + errText(e)});
+    paintUpdateJob();
+  }
+}
+
+async function startUpdate(info) {
+  if (updateJob && updateJob.phase !== 'failed') return;
+  const job = updateJob = {info, phase:'downloading', percent:0, message:'正在连接下载源…'};
+  paintUpdateJob();
+  let polling = false;
   const timer = setInterval(async () => {
+    if (polling) return;
+    polling = true;
     try {
       const st = await invoke('update_download_state');
-      const line = $('#upd-state');
-      const fill = $('#upd-fill');
-      if (!line || !fill) return;
+      if (job !== updateJob || job.phase !== 'downloading') return;
       const total = st.total || 0;
-      const pct = total ? Math.min(100, st.downloaded / total * 100) : 0;
-      fill.style.width = pct.toFixed(1) + '%';
-      if (st.phase === 'verifying') line.textContent = `已下载 ${fmtUpdateSize(st.downloaded)}，正在校验…`;
-      else if (st.phase === 'downloading') line.textContent = `正在下载 ${fmtUpdateSize(st.downloaded)}${total ? ' / ' + fmtUpdateSize(total) : ''}`;
-    } catch {}
+      job.percent = total ? Math.min(100, st.downloaded / total * 100) : 0;
+      if (st.phase === 'verifying') job.message = '正在校验…';
+      else if (st.phase === 'downloading') job.message = '正在下载 ' + fmtUpdateSize(st.downloaded)
+        + (total ? ' / ' + fmtUpdateSize(total) : '');
+      paintUpdateJob();
+    } catch {} finally { polling = false; }
   }, 300);
-  let path = '';
   try {
-    path = await invoke('update_download', {
-      url: info.asset_url, name: info.asset_name,
-      size: info.asset_size || 0, md5: info.asset_md5 || null,
+    if (!info.asset_url) throw new Error('该版本没有可下载的 exe 附件');
+    job.path = await invoke('update_download', {
+      url:info.asset_url, name:info.asset_name, size:info.asset_size || 0, md5:info.asset_md5 || null,
     });
+    Object.assign(job, {phase:'ready', percent:100, message:'下载并校验完成，请点击下方按钮重启并更新'});
   } catch (e) {
+    Object.assign(job, {phase:'failed', percent:0, error:'下载失败：' + errText(e)});
+  } finally {
     clearInterval(timer);
-    const line = $('#upd-state');
-    if (line) { line.className = 'upd-line bad'; line.textContent = '下载失败：' + e; }
-    if (go) go.disabled = false;
-    return;
+    paintUpdateJob();
   }
-  clearInterval(timer);
-  const fill = $('#upd-fill');
-  if (fill) fill.style.width = '100%';
-  const line = $('#upd-state');
-  if (line) { line.className = 'upd-line ok'; line.textContent = '下载并校验完成，重启后生效'; }
-  box.insertAdjacentHTML('beforeend',
-    '<div class="upd-actions"><button class="mini" id="upd-apply">立即重启并更新</button></div>');
-  $('#upd-apply').onclick = async () => {
-    try {
-      const l = $('#upd-state');
-      if (l) l.textContent = '正在重启并更新…';
-      await invoke('update_apply', { path });
-      setUpdateBadge(null);
-      toast('正在重启以完成更新…');
-    } catch (e) {
-      const l = $('#upd-state');
-      if (l) { l.className = 'upd-line bad'; l.textContent = '无法自动重启：' + e; }
-      toast('更新失败：' + e);
-    }
-  };
 }
 
 async function renderSettings() {
@@ -1837,18 +1862,24 @@ async function renderSettings() {
     updBox.innerHTML = `<div class="upd-line">发现新版本 <b>${esc(info.latest)}</b>，当前 ${esc(info.current)}${when ? ' · ' + esc(when) : ''}</div>
       <pre class="upd-notes">${esc(info.notes || '（该版本未附说明）')}</pre>
       <div class="upd-actions"><button class="mini" id="upd-go">下载并更新</button>
-        <span class="hint">${fmtUpdateSize(info.asset_size)}</span></div>`;
+        <span class="hint">${fmtUpdateSize(info.asset_size)}</span></div><div id="upd-progress"></div>`;
     $('#upd-go').onclick = () => startUpdate(info);
+    paintUpdateJob();
   };
   $('#upd-check').onclick = async () => {
-    if (!updBox) return;
+    if (!updBox || ['downloading','applying'].includes(updateJob?.phase)) return;
+    $('#upd-check').disabled = true;
     updBox.hidden = false;
     updBox.innerHTML = '<div class="upd-line">正在向 GitHub 查询最新版本…</div>';
     const info = await checkUpdate();
     if (seq !== viewSeq) return;
-    updRender(info);
+    $('#upd-check').disabled = false;
+    if (updateJob && !info.error && (info.asset_url !== updateJob.info.asset_url || !info.has_update)) updateJob = null;
+    updRender(updateJob?.info || info);
+    if (info.error && updateJob) toast('检查失败：' + info.error);
   };
-  if (UPDATE && UPDATE.info && UPDATE.info.has_update) updRender(UPDATE.info);
+  if (updateJob) updRender(updateJob.info);
+  else if (UPDATE && UPDATE.info && UPDATE.info.has_update) updRender(UPDATE.info);
 
   // Each preference is independent of the source lists. Preserve newer volume changes.
   let revision = 0;

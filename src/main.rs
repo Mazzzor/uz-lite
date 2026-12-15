@@ -380,20 +380,23 @@ async fn classes(source_name: String) -> Result<Vec<VodClass>, String> {
 }
 
 #[tauri::command]
-async fn detail(source_name: String, id: String) -> Option<model::Vod> {
+async fn detail(source_name: String, id: String) -> Result<Option<model::Vod>, String> {
     let state = store::get_state();
-    let s = state.sources.iter().find(|s| s.enabled && s.name == source_name)?;
-    vod::detail(s, &id).await.map(|(v, _)| v)
+    let Some(s) = state.sources.iter().find(|s| s.enabled && s.name == source_name) else {
+        return Ok(None);
+    };
+    vod::detail_checked(s, &id).await.map(|(v, _)| Some(v))
 }
 
+/// 取播放线路。源不存在仍返回空数组（前端已先校验并给出提示），
+/// 请求/解析失败带上具体原因，避免界面只剩一句无法归因的「未获取到播放线路」。
 #[tauri::command]
-async fn play_lines(source_name: String, id: String) -> Vec<PlayLine> {
+async fn play_lines(source_name: String, id: String) -> Result<Vec<PlayLine>, String> {
     let state = store::get_state();
-    let s = match state.sources.iter().find(|s| s.enabled && s.name == source_name) {
-        Some(s) => s,
-        None => return vec![],
+    let Some(s) = state.sources.iter().find(|s| s.enabled && s.name == source_name) else {
+        return Ok(vec![]);
     };
-    vod::lines(s, &id).await
+    vod::lines_checked(s, &id).await
 }
 
 #[tauri::command]

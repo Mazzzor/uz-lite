@@ -1083,6 +1083,29 @@ class Flows(unittest.TestCase):
         "}"
     )
 
+    def test_update_retry_and_detached_settings(self):
+        self.js(self.UPDATE)
+        self.nav("settings")
+        self.click("#upd-check")
+        self.js("()=>{route.update_download=()=>new Promise((ok,fail)=>{window.finish=ok;window.fail=fail})}")
+        self.click("#upd-go")
+        self.js("()=>{fail('模拟断网')}")
+        self.p.wait_for_selector("#upd-state.bad")
+        self.click("#upd-go")
+        self.assertEqual(self.p.locator("#upd-state").count(), 1)
+        self.assertNotIn("模拟断网", self.p.inner_text("#upd-box"))
+        self.nav("home")
+        self.nav("settings")
+        self.p.wait_for_selector("#upd-state")
+        self.assertTrue(self.p.is_disabled("#upd-go"))
+        self.nav("home")
+        self.js("()=>{finish('mock.exe')}")
+        self.nav("settings")
+        self.p.wait_for_selector("#upd-apply")
+        self.assertEqual(self.p.locator("#upd-state").count(), 1)
+        self.assertIn("校验完成", self.p.inner_text("#upd-state"))
+        self.assertEqual(self.js("calls.filter(([c])=>c==='update_download').length"), 2)
+
     def test_update_check_download_and_apply(self):
         p = self.p
         self.js(self.UPDATE)
@@ -1136,6 +1159,18 @@ class Flows(unittest.TestCase):
         saved = self.js("calls.filter(([c])=>c==='set_settings').pop()[1].s")
         # 旧版配置文件没有该字段时按开启处理
         self.assertIn("update_auto", saved)
+
+    def test_play_lines_failure_shows_reason(self):
+        self.js("window.route={play_lines:()=>{throw 'HTTP 403'}}")
+        self.play()
+        self.p.wait_for_function("document.querySelector('#stage-text').innerText.includes('未获取到播放线路')")
+        self.assertIn("HTTP 403", self.p.inner_text("#stage-text"))
+
+    def test_detail_failure_shows_reason(self):
+        self.js("window.route={detail:()=>{throw '网络错误：连接被重置'}}")
+        self.click(".card")
+        self.p.wait_for_function("document.querySelector('#detail').innerText.includes('无法打开这部影片')")
+        self.assertIn("网络错误", self.p.inner_text("#detail"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

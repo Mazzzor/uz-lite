@@ -164,6 +164,36 @@ impl ResponseBody {
     }
 }
 
+fn retryable_detail(error: &str) -> bool {
+    error.split('；').all(|e| {
+        matches!(e, "读取响应失败" | "接口返回了空内容")
+            || e.starts_with("网络错误")
+            || e.starts_with("连接超时")
+            || matches!(e.strip_prefix("HTTP ").and_then(|s| s.split_whitespace().next()),
+                        Some("408" | "500" | "502" | "503" | "504"))
+    })
+}
+
+// Retry transient failures once per operation, not permanent HTTP failures.
+async fn fetch_source_retry(src: &Source, pairs: &[(&str, &str)]) -> Result<ResponseBody, String> {
+    match fetch_source(src, pairs).await {
+        Err(e) if retryable_detail(&e) => {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            fetch_source(src, pairs).await
+        }
+        other => other,
+    }
+}
+
+/// 在详情列表里按 id 找目标影片（macCMS 的 vod_id 可能是数字或字符串）。
+fn pick_detail(mut items: Vec<Vod>, id: &str) -> Option<Vod> {
+    items.drain(..).find(|v| match &v.vod_id {
+        serde_json::Value::String(s) => s == id,
+        serde_json::Value::Number(n) => n.to_string() == id,
+        _ => false,
+    })
+}
+
 async fn fetch_source(src: &Source, pairs: &[(&str, &str)]) -> Result<ResponseBody, String> {
     let url = build_url(src, pairs)?;
     let target = url.as_str();
@@ -211,15 +241,30 @@ fn parse_detail(body: &ResponseBody) -> Result<Vec<Vod>, String> {
         let r = crate::xmlapi::parse_list(&body.bytes)?;
         return Ok(r.items.into_iter().map(xml_vod_to_vod).collect());
     }
-    // 详情只需 list；不要因无关的 code/total/pagecount 类型或空 class 拒绝整页。
     #[derive(serde::Deserialize)]
     struct DetailPage {
-        #[serde(deserialize_with = "crate::parse::null_vec")]
+        #[serde(default, deserialize_with = "crate::parse::null_vec")]
         list: Vec<Vod>,
+        #[serde(default)] code: serde_json::Value,
+        #[serde(default)] msg: serde_json::Value,
+        #[serde(default)] message: serde_json::Value,
     }
-    serde_json::from_slice::<DetailPage>(&body.bytes)
-        .map(|r| r.list)
-        .map_err(|e| format!("JSON 详情解析失败：{e}"))
+    let page = serde_json::from_slice::<DetailPage>(&body.bytes)
+        .map_err(|e| format!("JSON 详情解析失败：{e}"))?;
+    if page.list.is_empty() {
+        let code = page.code.as_str().map(str::to_owned).unwrap_or_else(|| page.code.to_string());
+        let message = [&page.msg, &page.message].into_iter()
+            .filter_map(|v| v.as_str()).map(str::trim).find(|v| !v.is_empty());
+        if !matches!(code.as_str(), "1" | "200" | "true") {
+            if let Some(msg) = message {
+                return Err(format!("接口提示：{}", msg.chars().take(120).collect::<String>()));
+            }
+            if !page.code.is_null() {
+                return Err(format!("接口返回错误码：{}", code.chars().take(32).collect::<String>()));
+            }
+        }
+    }
+    Ok(page.list)
 }
 
 /// XML 条目 → 统一 Vod 结构（字段一一对应）
@@ -1067,10 +1112,26 @@ pub async fn probe(src: &Source) -> Result<(SourceFormat, usize, usize), String>
 ///
 /// 西瓜 XML 优先使用 videolist；其他源保留 detail 优先，按影片 ID 验证返回结果。
 pub async fn detail(src: &Source, id: &str) -> Option<(Vod, Vec<PlayLine>)> {
+    detail_checked(src, id).await.ok()
+}
+
+/// 同 `detail`，但保留失败原因：
+/// - `Ok((v, lines))` 且 `lines` 为空 = 源确实返回了这部片，但没有播放地址；
+/// - `Err(reason)` = 请求/解析失败（HTTP 状态、超时、格式不符、id 不存在）。
+/// 界面以前把两种情况都显示成「未获取到播放线路」，用户和日志都拿不到线索。
+pub async fn detail_checked(src: &Source, id: &str) -> Result<(Vod, Vec<PlayLine>), String> {
+    fetch_detail(src, id, false).await
+}
+
+pub async fn lines_checked(src: &Source, id: &str) -> Result<Vec<PlayLine>, String> {
+    fetch_detail(src, id, true).await.map(|(_, lines)| lines)
+}
+
+async fn fetch_detail(src: &Source, id: &str, require_lines: bool) -> Result<(Vod, Vec<PlayLine>), String> {
     let key = list_key(src, "detail", &[("ids", id)]);
     if let Some(v) = detail_cache().get(&key) {
         let lines = parse_play(&v.vod_play_from, &v.vod_play_url);
-        return Some((v, lines));
+        return Ok((v, lines));
     }
     let xml = src.format == SourceFormat::Xml
         || (src.format == SourceFormat::Auto && SourceFormat::hint(&src.api) == SourceFormat::Xml);
@@ -1080,27 +1141,47 @@ pub async fn detail(src: &Source, id: &str) -> Option<(Vod, Vec<PlayLine>)> {
         ["detail", "videolist"]
     };
     let mut matched = None;
+    let mut errors: Vec<String> = Vec::new();
     for ac in actions {
-        let Ok(body) = fetch_source(src, &[("ac", ac), ("ids", id)]).await else {
-            continue;
+        let body = match fetch_source_retry(src, &[("ac", ac), ("ids", id)]).await {
+            Ok(body) => body,
+            Err(e) => {
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
+                continue;
+            }
         };
-        let Ok(items) = parse_detail(&body) else {
-            continue;
+        let items = match parse_detail(&body) {
+            Ok(items) => items,
+            Err(e) => {
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
+                continue;
+            }
         };
-        if let Some(v) = items.into_iter().find(|v| match &v.vod_id {
-            serde_json::Value::String(s) => s == id,
-            serde_json::Value::Number(n) => n.to_string() == id,
-            _ => false,
-        }) {
+        if let Some(v) = pick_detail(items, id) {
             let lines = parse_play(&v.vod_play_from, &v.vod_play_url);
             if !lines.is_empty() {
                 detail_cache().put(key, v.clone());
-                return Some((v, lines));
+                return Ok((v, lines));
             }
             matched = Some((v, lines));
         }
     }
-    matched
+    if let Some(m) = matched {
+        // Keep readable metadata even when the alternate playback endpoint failed.
+        if require_lines && !errors.is_empty() {
+            return Err(errors.join("；"));
+        }
+        return Ok(m);
+    }
+    Err(if errors.is_empty() {
+        "源没有返回这部影片的详情".to_string()
+    } else {
+        errors.join("；")
+    })
 }
 
 /// 解析 mac cms 播放串：线路用 $$$ 分隔，剧集用 # 分隔，标题$地址
@@ -1113,7 +1194,7 @@ pub fn parse_play(from: &str, play: &str) -> Vec<PlayLine> {
         for seg in block.split('#') {
             let (label, raw) = seg.split_once('$').unwrap_or(("", seg));
             let url = raw.trim();
-            if url.is_empty() {
+            if !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
                 continue;
             }
             let title = if label.trim().is_empty() {
@@ -1439,5 +1520,49 @@ mod interface_tests {
             assert_eq!(lines[0].name, "xiguam3u8");
             assert_eq!(lines[0].episodes.len(), 119);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_failure_classification() {
+        assert!(retryable_detail("HTTP 503 Service Unavailable"));
+        for status in ["HTTP 404 Not Found", "HTTP 403 Forbidden", "HTTP 429 Too Many Requests"] {
+            assert!(!retryable_detail(status));
+        }
+        let lines = parse_play("坏$$$有效", "第一集$暂无播放地址$$$第2集$https://example.invalid/v?sig=A%2BB");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].name, "有效");
+        assert_eq!(lines[0].episodes[0].url, "https://example.invalid/v?sig=A%2BB");
+        let body = ResponseBody::parse(SourceFormat::Json,
+            r#"{"code":0,"msg":"服务维护","list":[]}"#.as_bytes().to_vec()).unwrap();
+        assert!(parse_detail(&body).unwrap_err().contains("服务维护"));
+    }
+
+    fn vod(json: &str) -> Vod {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn detail_picks_the_requested_id_only() {
+        let items = vec![
+            vod(r#"{"vod_id":1,"vod_name":"甲"}"#),
+            vod(r#"{"vod_id":"2","vod_name":"乙"}"#),
+        ];
+        assert_eq!(pick_detail(items.clone(), "1").unwrap().vod_name, "甲");
+        assert_eq!(pick_detail(items.clone(), "2").unwrap().vod_name, "乙");
+        assert!(pick_detail(items, "3").is_none());
+    }
+
+    /// 源返回了这部片但没有任何播放地址：能匹配到条目、线路为空，
+    /// 调用方据此给出「没有播放地址」而不是「请求失败」。
+    #[test]
+    fn matched_but_without_play_url_yields_no_lines() {
+        let v = vod(r#"{"vod_id":"7","vod_name":"丙","vod_play_from":"","vod_play_url":""}"#);
+        assert!(parse_play(&v.vod_play_from, &v.vod_play_url).is_empty());
+        assert!(pick_detail(vec![v], "7").is_some());
     }
 }

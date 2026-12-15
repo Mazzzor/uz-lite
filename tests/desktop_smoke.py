@@ -1,5 +1,6 @@
 """Exercise the release on a private loopback CMS, VP8 test pattern and disposable state."""
 import json
+import tomllib
 import os
 import re
 from urllib.parse import parse_qs, urlsplit
@@ -73,6 +74,30 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == '/line-test':
+            query = parse_qs(urlsplit(self.path).query)
+            action, case = query['ac'][0], query['ids'][0]
+            self.server.catalog_requests.append(action)
+            if case == '404':
+                self.send_error(404)
+                return
+            if ((case == 'mixed' and action == 'videolist') or
+                    (case == 'retry' and len(self.server.catalog_requests) == 1)):
+                self.send_error(503)
+                return
+            url = '第1集$http://127.0.0.1/test.mp4'
+            if case in ('mixed','empty') or (case == 'fallback' and action == 'detail'):
+                url = ''
+            elif case == 'bad':
+                url = '第1集$暂无播放地址'
+            item = dict(vod_id=case, vod_name='测试', vod_play_url=url, vod_play_from='测试')
+            payload = dict(code=0, msg='服务维护', list=[]) if case == 'denied' else dict(list=[item])
+            data = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.startswith('/case/'):
             item = dict(vod_id=42, vod_name='正常影片')
             payload = {
@@ -241,7 +266,9 @@ def launch(pw, base, test, *, empty=False):
             else:
                 p.wait_for_selector('#grid .card:not(.skeleton)')
                 assert p.inner_text('#grid .name') == '本地演示'
-            assert p.evaluate("invoke('version')") == '1.8.15'
+            with (EXE.parents[2] / 'Cargo.toml').open('rb') as manifest:
+                expected = tomllib.load(manifest)['package']['version']
+            assert p.evaluate("invoke('version')") == expected
             test(p)
             assert not errors, errors
         except Exception:
@@ -602,6 +629,28 @@ def mixed_audit(p, server):
             return [items.length,await invoke('search_unsupported')]}""", api)
         assert result == [count, ['tmp'] if case == 'denied' else []], result
     print('PASS clean query, isolated malformed JSON rows, boolean fields and JSON search denial')
+
+
+    ev("api=>invoke('set_sources',{sources:[{name:'probe',api,format:'json',enabled:true}]})",
+       f'http://127.0.0.1:{server.server_port}/line-test')
+    for case, expected in [('retry','ok'),('404','HTTP 404'),('mixed','HTTP 503'),
+                           ('bad',[]),('empty',[]),('fallback','ok'),('denied','服务维护')]:
+        server.catalog_requests.clear()
+        result = ev("""async id=>{
+            try {return await invoke('play_lines',{sourceName:'probe',id})}
+            catch(e) {return String(e)}
+        }""", case)
+        if expected == 'ok':
+            assert result[0]['episodes'][0]['url'] == 'http://127.0.0.1/test.mp4', result
+        elif isinstance(expected, str):
+            assert expected in result, result
+        else:
+            assert result == expected, result
+        actions = ['detail','detail'] if case == 'retry' else ['detail','videolist']
+        if case == 'mixed':
+            actions.append('videolist')
+        assert server.catalog_requests == actions, (case, server.catalog_requests)
+        print('PASS line check', case, actions)
 
 
 def main():
