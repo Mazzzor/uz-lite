@@ -1,5 +1,7 @@
 # UZ Lite — 高效影视聚合
 
+**官网 / 下载：[https://mazzzor.github.io/uz-lite/](https://mazzzor.github.io/uz-lite/)**
+
 一个用 Rust + Tauri 2 + WebView2 重写的影视聚合桌面端。从找片工具到个人观影中心：聚合多视频源、连播、按影片续看、SegFast 边看边缓存，全部原生实现，不依赖 Flutter/mpv。
 
 - 发布版 exe：**3.6 MB**（原版 29 MB，体积差约 8 倍；不含系统 WebView2）
