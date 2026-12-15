@@ -1118,23 +1118,17 @@ async function openPlayer(v, title, record = library.recent(v)) {
   $('#episodes').replaceChildren();
   $('#ep-count').textContent = '';
   showStage('正在获取播放线路…', true);
-  let lines;
-  try { lines = await invoke('play_lines', { sourceName: v.source, id: v.id }); }
-  catch (err) {
-    if (session === playerSeq) showStage('未获取到播放线路：' + errText(err), false);
-    return;
-  }
-  if (session !== playerSeq) return;
-  if (!lines.length) {
-    showStage('未获取到播放线路，请返回后换源', false);
-    return;
-  }
-  lineSel.innerHTML = lines.map((l,i) => `<option value="${i}">${esc(l.name)}</option>`).join('');
-  lineSel.style.display = lines.length > 1 ? '' : 'none';
+  let lines = [];
   const desired = record ? library.episode(record) : '';
-  const preferred = lines.findIndex(l => l.name === record?.line && episodeIndex(l.episodes, desired) >= 0);
-  const first = preferred >= 0 ? preferred : Math.max(0, lines.findIndex(l => episodeIndex(l.episodes, desired) >= 0));
-  lineSel.value = String(first);
+
+  function setLineOptions(preferName, fallbackIndex) {
+    lineSel.innerHTML = lines.map((l,i) => `<option value="${i}">${esc(l.name)}</option>`).join('');
+    lineSel.style.display = lines.length > 1 ? '' : 'none';
+    let idx = preferName ? lines.findIndex(l => l.name === preferName) : -1;
+    if (idx < 0) idx = Math.max(0, Math.min(fallbackIndex, lines.length - 1));
+    lineSel.value = String(idx);
+    return idx;
+  }
 
   function loadLine(index, wanted, resume) {
     const {episodes: eps, name} = lines[index];
@@ -1173,6 +1167,64 @@ async function openPlayer(v, title, record = library.recent(v)) {
     const value = playback?.started && video.duration > 0 ? video.currentTime / video.duration : playback?.resume;
     loadLine(+lineSel.value, playback?.title || desired, value);
   };
+
+  // 刷新：重新向源站要一次线路（播放地址可能已过期或 403），再按当前线路名、当前集名与观看进度续播。
+  // 正在播放时刷新失败不动原播放，只提示原因；首次线路就没取到时，刷新按钮同样可重试。
+  const reloadBtn = $('#p-reload');
+  reloadBtn.disabled = false;
+  let reloading = false;
+  reloadBtn.onclick = async () => {
+    if (reloading || session !== playerSeq) return;
+    reloading = true;
+    reloadBtn.disabled = true;
+    const video = $('#video');
+    const prev = playback;
+    const wantedEp = prev ? prev.title : desired;
+    const lineName = prev?.line || '';
+    const previousIndex = +lineSel.value || 0;
+    const progress = prev
+      ? (prev.started && Number.isFinite(video.duration) && video.duration > 0
+          ? video.currentTime / video.duration
+          : (prev.resume ?? prev.last ?? 0))
+      : (STATE.settings.history ? record?.progress || 0 : 0);
+    if (!prev) showStage('正在重新获取播放线路…', true);
+    try {
+      const fresh = await invoke('play_lines', { sourceName: v.source, id: v.id });
+      if (session !== playerSeq) return;
+      if (!fresh.length) {
+        if (!prev) showStage('未获取到播放线路，请返回后换源', false);
+        toast('刷新失败：未获取到播放线路');
+        return;
+      }
+      lines = fresh;
+      const index = setLineOptions(lineName, previousIndex);
+      loadLine(index, wantedEp, progress);
+      toast('已刷新当前线路');
+    } catch (err) {
+      if (session !== playerSeq) return;
+      if (!prev) showStage('未获取到播放线路：' + errText(err), false);
+      toast('刷新失败：' + errText(err));
+    } finally {
+      if (session === playerSeq) {
+        reloading = false;
+        reloadBtn.disabled = false;
+      }
+    }
+  };
+
+  try { lines = await invoke('play_lines', { sourceName: v.source, id: v.id }); }
+  catch (err) {
+    if (session === playerSeq) showStage('未获取到播放线路：' + errText(err), false);
+    return;
+  }
+  if (session !== playerSeq) return;
+  if (!lines.length) {
+    showStage('未获取到播放线路，请返回后换源', false);
+    return;
+  }
+  const preferred = lines.findIndex(l => l.name === record?.line && episodeIndex(l.episodes, desired) >= 0);
+  const first = preferred >= 0 ? preferred : Math.max(0, lines.findIndex(l => episodeIndex(l.episodes, desired) >= 0));
+  setLineOptions('', first);
   loadLine(first, desired, STATE.settings.history ? record?.progress : 0);
   // 点播即记：解析接口超时回退 + 起播缓冲可能耗 5~20 秒，这期间返回/退出
   // 也必须留下"看过"，不能等 onplaying 才写第一条历史。
@@ -2274,6 +2326,8 @@ function closePlayer() {
   setCopySource('');
   playerCtx = null;
   $('#p-line').onchange = null;
+  $('#p-reload').onclick = null;
+  $('#p-reload').disabled = false;
   PL.el.classList.remove('webfs');
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   plHidePop();

@@ -811,6 +811,61 @@ class Flows(unittest.TestCase):
         self.click('#p-back')
         self.assertTrue(self.js("!playerSrc && $('#p-copy').disabled"))
 
+    def _reload_lines(self, prefix):
+        # 覆盖 play_lines 桩：返回带新地址前缀的线路，用来证明刷新真的重新取了线路
+        return ("window.route={play_lines:()=>{window.reloadCount=(window.reloadCount||0)+1;"
+                "return ['A','B'].map(name=>({name,episodes:[1,2,3,4,5].map(i=>"
+                "({title:'第'+i+'集',url:'https://mock.invalid/" + prefix + "'+i+'.mp4'}))}))}}")
+
+    def test_reload_refetches_lines_and_keeps_episode_and_position(self):
+        self.play()
+        self.js("let v=document.querySelector('#video');v.dispatchEvent(new Event('playing'));v.currentTime=612")
+        self.js(self._reload_lines('reloaded-'))
+        self.click('#p-reload')
+        self.p.wait_for_function("document.querySelector('#video').dataset.play==='https://mock.invalid/reloaded-5.mp4'")
+        self.assertEqual(self.js('window.reloadCount'), 1)
+        self.assertIn('第5集', self.p.inner_text('#p-title'))
+        self.assertAlmostEqual(self.js("document.querySelector('#video').currentTime"), 612)
+        self.assertEqual(self.js("$('#p-line').options[$('#p-line').value].textContent"), 'A')
+        self.assertIn('已刷新当前线路', self.p.inner_text('#toast'))
+        self.assertTrue(self.js("!$('#p-reload').disabled"))
+
+    def test_reload_failure_keeps_playback_and_shows_reason(self):
+        self.play()
+        self.js("let v=document.querySelector('#video');v.dispatchEvent(new Event('playing'));v.currentTime=300")
+        self.js("window.route={play_lines:()=>{throw Error('HTTP 403')}}")
+        self.click('#p-reload')
+        self.p.wait_for_function("$('#toast').textContent.includes('刷新失败')")
+        self.assertIn('刷新失败：HTTP 403', self.p.inner_text('#toast'))
+        self.assertTrue(self.js("!!playback && playback.src==='https://mock.invalid/ep5.mp4'"))
+        self.assertEqual(self.js("document.querySelector('#video').dataset.play"), 'https://mock.invalid/ep5.mp4')
+        self.assertIn('第5集', self.p.inner_text('#p-title'))
+        self.assertTrue(self.js("!$('#p-reload').disabled"))
+
+    def test_reload_recovers_after_initial_lines_error(self):
+        self.js("window.route={play_lines:()=>{window.tries=(window.tries||0)+1;"
+                "if(window.tries===1)throw Error('HTTP 403');"
+                "return ['A'].map(name=>({name,episodes:[1,2,3,4,5].map(i=>"
+                "({title:'第'+i+'集',url:'https://mock.invalid/re-'+i+'.mp4'}))}))}}")
+        self.play()
+        self.assertIn('未获取到播放线路：HTTP 403', self.p.inner_text('#stage-text'))
+        self.click('#p-reload')
+        self.p.wait_for_function("document.querySelector('#video').dataset.play==='https://mock.invalid/re-5.mp4'")
+        self.assertEqual(self.js('window.tries'), 2)
+        self.assertIn('第5集', self.p.inner_text('#p-title'))
+        self.assertTrue(self.js("!$('#p-copy').disabled && playerSrc==='https://mock.invalid/re-5.mp4'"))
+
+    def test_reload_ignores_stale_result_after_closing_player(self):
+        self.js("window.slow=true")
+        self.click(".card")
+        self.click("#play-btn")
+        self.p.wait_for_function("!$('#p-copy').disabled")
+        self.js("window.route={play_lines:()=>new Promise(r=>setTimeout(()=>r([{name:'迟到的线路',episodes:[{title:'第1集',url:'https://mock.invalid/late.mp4'}]}]),300))}")
+        self.click('#p-reload')
+        self.click('#p-back')
+        self.p.wait_for_timeout(450)
+        self.assertTrue(self.js("$('#player').classList.contains('hidden') && !playback && !playerSrc && !PL.srcURL"))
+
     def test_history_resumes_exact_episode(self):
         self.nav("history")
         self.click(".list-row .info")

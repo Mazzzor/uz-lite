@@ -89,8 +89,8 @@ jobs:
 
 | 位置 | 字段 |
 |---|---|
-| `index.html` | 顶栏按钮、首屏 CTA、下载区按钮的 `releases/download/v1.8.17/UZLite-1.8.17.exe`；首屏与下载区的 `data-dl-version`；下载卡标题；MD5 / SHA256 / 大小三行；JSON-LD 的 `softwareVersion` / `downloadUrl` / `datePublished` / `fileSize`；版本历史第一条 |
-| `assets/js/site.js` | `var CURRENT = '1.8.17';`（用于判断 GitHub 上是否有更新版本） |
+| `index.html` | 顶栏按钮、首屏 CTA、下载区按钮的 `releases/download/v1.8.18/UZLite-1.8.18.exe`；首屏与下载区的 `data-dl-version`；下载卡标题；MD5 / SHA256 / 大小三行；JSON-LD 的 `softwareVersion` / `downloadUrl` / `datePublished` / `fileSize`；版本历史第一条 |
+| `assets/js/site.js` | `var CURRENT = '1.8.18';`（用于判断 GitHub 上是否有更新版本） |
 | `sitemap.xml` | `<lastmod>` |
 
 页面加载时会探测 `api.github.com/repos/Mazzzor/uz-lite/releases/latest`：如果发现比 `CURRENT` 新的版本，会自动把 `[data-dl-link]` 全部指向最新 release 的 exe、把 `[data-dl-version]` 改成新版本号，并显示提示。所以漏改按钮链接不会让用户下到旧版；但 MD5 / SHA256 是静态文案，发版时仍需手工同步（或干脆删掉数字，只保留「以上下方 Release 页为准」）。

@@ -44,7 +44,7 @@ li::before{{content:"";width:8px;height:8px;border-radius:50%;background:#4aa8ff
   <div class="url">github.com/Mazzzor/uz-lite</div>
 </div>
 <div class="right">
-  <div class="pill"><i></i> v1.8.17 · Windows</div>
+  <div class="pill"><i></i> v1.8.18 · Windows</div>
   <div class="frame"><img src="{shot}"></div>
 </div>
 </div></body></html>"""

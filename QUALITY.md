@@ -616,3 +616,34 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 
 - 105 项 Rust 测试、85 项 Chrome 交互测试通过。模拟更新下载失败、重试、下载期间离开设置及返回、切页后下载完成；核对唯一进度条和重启入口。未实际安装更新。
 - 真实桌面程序连接临时本地服务，核对 7 组线路请求：临时 503 后恢复；持续 404 两种操作各一次；空线路叠加备用接口 503 保留错误；文本占位符不作为地址；纯空线路；备用线路可用；JSON 服务维护。测试版本取自 Cargo.toml。
+
+## 1.8.18（2026-12-15）｜播放器「刷新」按钮
+
+### 需求
+
+播放器界面右上角，在「收藏」「复制链接」旁边再加一个「刷新」按钮：重新向源站要一次当前线路，按原线路、原剧集、原进度续播。
+
+### 实现
+
+| 位置 | 说明 |
+|---|---|
+| `frontend/index.html` | 播放器顶栏 `.player-bar` 在 `#p-copy` 后新增 `<button id="p-reload" title="重新获取当前线路并停留在当前集与进度">⟳ 刷新</button>`；样式沿用顶栏按钮规则，无需新增 CSS |
+| `frontend/app.js` `openPlayer()` | 线路下拉渲染抽成 `setLineOptions(preferName, fallbackIndex)`；新增 `#p-reload` 点击处理：记录当前 `playback.title/line` 与进度（已起播且有 duration 用 `currentTime/duration`，否则用 `resume/last`）→ 再次 `invoke('play_lines')` → 按线路名匹配（找不到回退原下标）→ `loadLine(index, 原剧集名, 进度)`。首次 `play_lines` 失败/空线路时也先绑定了刷新按钮，可直接点击重试（用历史记录的剧集与进度）。`reloading` 防连点；`session !== playerSeq` 的过期结果直接丢弃 |
+| `frontend/app.js` `closePlayer()` | 清空 `#p-reload.onclick` 并复位 `disabled` |
+
+### 行为约定
+
+- 播放中刷新失败（`play_lines` 抛错 / 返回空线路）：不打断当前播放，只 toast「刷新失败：<原因>」或「刷新失败：未获取到播放线路」。
+- 首次未取到线路（`playback` 为空）：刷新失败时把原因写回舞台提示（「未获取到播放线路：<原因>」）；成功后直接起播并恢复历史剧集与进度。
+- 刷新成功后线路下拉按线路名重新定位（线路列表变化时不会错位），当前剧集按标题而不是序号匹配。
+- 刷新后 `#p-copy` 同步为新地址（走 `playURL → setCopySource`）；若原剧集在新线路中不存在，沿用「该线路未匹配到原剧集」提示并禁用复制。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 交互测试 | `tests/ux_flow.py` 89 项通过（新增 4 项：刷新重新取线路并保留线路/剧集/进度、刷新失败保留原播放并提示原因、首次线路失败后刷新恢复、关闭播放器后过期刷新结果被丢弃） |
+| JS 语法 | `node --check frontend/app.js` 通过 |
+| 截图 | `site/tools/shoot.py` 重拍播放器截图，顶栏依次为 返回 / 标题 / 原线路 / 线路下拉 / ☆ 收藏 / ⧉ 复制链接 / ⟳ 刷新 |
+| 构建产物 | `dist/UZLite-1.8.18.exe`，3,769,856 字节，MD5 `ca1a937a95bbae6178399d71dae1e32b`（`cargo build --release --offline`） |
+| 桌面/冒烟测试 | 未执行（需要真实窗口，避免打扰正在使用电脑的用户；改动仅在前端，由交互测试覆盖） |
