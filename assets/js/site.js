@@ -114,7 +114,7 @@
 
   // Live GitHub release check: only upgrade the download links if a newer version exists.
   // Every failure path is silent — the static links are always valid on their own.
-  var CURRENT = '1.8.17';
+  var CURRENT = '1.8.18';
   if (window.fetch && location.protocol.indexOf('http') === 0) {
     fetch('https://api.github.com/repos/Mazzzor/uz-lite/releases/latest', {
       headers: { 'Accept': 'application/vnd.github+json' }
