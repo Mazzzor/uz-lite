@@ -90,7 +90,7 @@ section { scroll-margin-top: 76px; }
   background: linear-gradient(100deg, #79c2ff 0%, #4aa8ff 38%, #9d86ff 78%);
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
-.lead { color: var(--sub); font-size: clamp(16px, 1.5vw, 18px); max-width: 33em; }
+.lead { color: var(--sub); font-size: clamp(16px, 1.5vw, 18px); max-width: 33em; text-wrap: pretty; }
 .lead strong { color: var(--txt); font-weight: 600; }
 .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 30px; }
 .btn {
