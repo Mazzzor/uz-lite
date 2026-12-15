@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UZ Lite — 3.6 MB 的影视聚合桌面端 | Rust + Tauri 2</title>
+<meta name="description" content="UZ Lite 是用 Rust + Tauri 2 + WebView2 重写的影视聚合桌面端：发布包 3.6 MB、平均 58 ms 冷启动、10 源并发 9x 加速、SegFast 边看边缓存、按影片续看与连播。不内置任何视频源与解析接口，Windows 10/11 免费下载。">
+<meta name="keywords" content="UZ Lite,影视聚合,桌面端,Tauri 2,Rust,WebView2,TVBox,macCMS,视频聚合,m3u8,HLS,SegFast,轻量应用">
+<meta name="author" content="Mazzzor">
+<meta name="theme-color" content="#0d1117">
+<link rel="canonical" href="https://mazzzor.github.io/uz-lite/">
+<link rel="icon" type="image/png" href="assets/img/favicon.png">
+<link rel="alternate icon" href="assets/img/favicon.ico">
+<link rel="stylesheet" href="assets/css/site.css">
+
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:site_name" content="UZ Lite">
+<meta property="og:title" content="UZ Lite — 3.6 MB 的影视聚合桌面端">
+<meta property="og:description" content="Rust + Tauri 2 重写：58 ms 冷启动、多源并发、SegFast 边看边缓存、按影片续看。不内置任何视频源，Windows 10/11 下载即用。">
+<meta property="og:url" content="https://mazzzor.github.io/uz-lite/">
+<meta property="og:image" content="https://mazzzor.github.io/uz-lite/assets/img/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="UZ Lite — 3.6 MB 的影视聚合桌面端">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="UZ Lite — 3.6 MB 的影视聚合桌面端">
+<meta name="twitter:description" content="Rust + Tauri 2 重写：58 ms 冷启动、多源并发、SegFast 边看边缓存。不内置任何视频源。">
+<meta name="twitter:image" content="https://mazzzor.github.io/uz-lite/assets/img/og.png">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "UZ Lite",
+  "alternateName": "UZLite",
+  "description": "用 Rust + Tauri 2 + WebView2 重写的影视聚合桌面端：多源并发采集、SegFast 边看边缓存、按影片续看与连播。不内置任何视频源或解析接口。",
+  "url": "https://mazzzor.github.io/uz-lite/",
+  "downloadUrl": "https://github.com/Mazzzor/uz-lite/releases/download/v1.8.17/UZLite-1.8.17.exe",
+  "softwareVersion": "1.8.17",
+  "datePublished": "2026-12-15",
+  "fileSize": "3769344",
+  "operatingSystem": "Windows 10, Windows 11",
+  "applicationCategory": "MultimediaApplication",
+  "applicationSubCategory": "VideoPlayer",
+  "softwareRequirements": "Windows 10/11 (64-bit), Microsoft Edge WebView2 Runtime",
+  "inLanguage": "zh-CN",
+  "author": { "@type": "Person", "name": "Mazzzor", "url": "https://github.com/Mazzzor" },
+  "codeRepository": "https://github.com/Mazzzor/uz-lite",
+  "license": "https://github.com/Mazzzor/uz-lite#许可",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "CNY" }
+}
+</script>
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="#top" aria-label="UZ Lite 首页">
+      <img src="assets/img/favicon.png" alt="" width="28" height="28">
+      UZ Lite <small>高效影视聚合</small>
+    </a>
+    <button class="menu-btn" id="menu-btn" type="button" aria-label="打开导航" aria-expanded="false" aria-controls="site-nav">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <nav class="nav" id="site-nav" aria-label="主导航">
+      <a href="#features">特性</a>
+      <a href="#screens">界面</a>
+      <a href="#perf">性能</a>
+      <a href="#download">下载</a>
+      <a href="#changelog">版本</a>
+      <a href="#faq">常见问题</a>
+      <a href="https://github.com/Mazzzor/uz-lite" target="_blank" rel="noopener">GitHub</a>
+      <a class="nav-dl" href="https://github.com/Mazzzor/uz-lite/releases/download/v1.8.17/UZLite-1.8.17.exe" data-dl-link>下载 v1.8.17</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+
+<!-- HERO -->
+<section class="hero">
+  <div class="container">
+    <div>
+      <span class="pill"><span class="dot" aria-hidden="true"></span> 最新版本 <b data-dl-version>v1.8.17</b> · 2026-12-15 发布</span>
+      <h1><span class="grad">UZ Lite</span><br>3.6 MB 的影视聚合<br>桌面端</h1>
+      <p class="lead">用 <strong>Rust + Tauri 2 + WebView2</strong> 原生重写。聚合你添加的视频源，<strong>10&nbsp;源并发 9x 加速</strong>、<strong>SegFast 边看边缓存</strong>、<strong>按影片续看与连播</strong>，全部内置。<br>默认零视频源——不预置任何接口、解析地址或影片。</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/Mazzzor/uz-lite/releases/download/v1.8.17/UZLite-1.8.17.exe" data-dl-link>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></svg>
+          下载 Windows 版 · 3.6 MB
+        </a>
+        <a class="btn btn-ghost" href="#screens">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+          查看界面截图
+        </a>
+      </div>
+      <div class="hero-meta">
+        <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg> Windows 10 / 11 64 位</span>
+        <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg> 单文件绿色 EXE，无需安装</span>
+        <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg> 不内置视频源，收藏/历史只存本机</span>
+      </div>
+    </div>
+    <div class="hero-shot">
+      <div class="shot-frame">
+        <img src="assets/img/shot-home.png" width="2560" height="1600" alt="UZ Lite 首页：顶部为首页/分类/搜索/历史/收藏/设置与已启用源，下方为继续观看卡片和最近更新影片封面墙" fetchpriority="high">
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- STATS -->
+<section class="stats" aria-label="关键数据">
+  <div class="container">
+    <div class="stats-grid reveal">
+      <div class="stat"><b>3.6 <em>MB</em></b><span>发布版单文件 exe（不含系统 WebView2）</span></div>
+      <div class="stat"><b>58 <em>ms</em></b><span>冷启动到首个可见窗口（本机平均）</span></div>
+      <div class="stat"><b>9<em>x</em></b><span>10 源并发采集 240 条：47 ms vs 串行 423 ms</span></div>
+      <div class="stat"><b>60 <em>MB</em></b><span>常驻内存，约 1,900 行核心代码</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- FEATURES -->
+<section class="section" id="features">
+  <div class="container">
+    <div class="sec-head reveal">
+      <span class="eyebrow">为什么是 UZ Lite</span>
+      <h2>小体积，不牺牲体验</h2>
+      <p>不是把网页塞进壳子，而是把找片、续看、播放、缓存整条链路在原生层重写了一遍。每一条能力都有对应的自动化回归用例。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat reveal">
+        <div class="feat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg></div>
+        <h3>极快的响应</h3>
+        <p>启动只加载界面，不预置任何源；添加自己的视频源后才开始拉取。</p>
+        <ul>
+          <li><b>10 源并发</b>采集，本地靶标实测快 9 倍</li>
+          <li><b>零拷贝 JSON 解析</b>，只取所需字段，2.5–2.7x 加速</li>
+          <li>封面图内存缓存，慢源不拖慢首屏卡片</li>
+        </ul>
+      </article>
+      <article class="feat reveal d1">
+        <div class="feat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="m10 8 5 3-5 3V8z"/><path d="M8 21h8"/></svg></div>
+        <h3>看片体验完整</h3>
+        <p>从打开播放器到下一集自动接上，中间不需要你记集数、拖进度。</p>
+        <ul>
+          <li><b>按影片续看</b>：换源换线不丢位置，首页一键续播</li>
+          <li><b>自定义连播</b>：等待 0–600 秒可调，真正播完才倒计时</li>
+          <li><b>换线匹配剧集</b>而非猜序号；无封面也能播</li>
+          <li>进度/音量拖动、倍速、画中画、网页全屏、<code>[</code> <code>]</code> 切集</li>
+        </ul>
+      </article>
+      <article class="feat reveal d2">
+        <div class="feat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="17" r="3"/><path d="m20.5 19.5 2 2"/></svg></div>
+        <h3>分类自动探测，慢源不拖后腿</h3>
+        <p>不用手动指定接口是 JSON 还是 XML，贴进去就能用。</p>
+        <ul>
+          <li>自动识别 <b>JSON / XML / macCMS</b>，按返回内容解析</li>
+          <li>限制并发源请求：<b>快源先显示，慢源后追加</b></li>
+          <li>旧查询不覆盖新结果；429 限流不熔断整条链路</li>
+        </ul>
+      </article>
+      <article class="feat reveal">
+        <div class="feat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></div>
+        <h3>SegFast — 当前集边看边缓存</h3>
+        <p>播放中的那一集按需预加载，向整集推进；不碰下一集。</p>
+        <ul>
+          <li>控制条显示<b>已落盘区间与整集百分比</b></li>
+          <li>拖动立刻重排下载队列，先补新位置</li>
+          <li>慢片备用请求竞争、单片错误自动回源</li>
+          <li>临时分片在异常退出后按锁回收，不跨会话残留</li>
+        </ul>
+      </article>
+      <article class="feat reveal d1">
+        <div class="feat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 7.5 8 9 4.5-1.5 8-4 8-9V6l-8-3z"/><path d="m9 12 2 2 4-4"/></svg></div>
+        <h3>可靠的数据层</h3>
+        <p>收藏、历史、设置这些丢了就找不回来的东西，写盘永远先写临时文件再原子替换。</p>
+        <ul>
+          <li><b>跟随 Windows 系统代理</b>，失败自动回退直连并记住通道</li>
+          <li>损坏的 state.json 拒绝覆盖，需先备份修复</li>
+          <li>影响收藏/历史/设置的缺陷必须先过自动化用例</li>
+        </ul>
+      </article>
+      <article class="feat reveal d2">
+        <div class="feat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 6-6 6 6 6M16 6l6 6-6 6M14 4l-4 16"/></svg></div>
+        <h3>可维护、可验证</h3>
+        <p>源码与证据全部公开：每一版的验证结果和缺陷证据链都记在 QUALITY.md。</p>
+        <ul>
+          <li>UI 只提交意图，写入由一个入口串行处理</li>
+          <li>单个新模块都定义失败、取消、重试与旧数据兼容</li>
+          <li>一条命令跑完全套：<code>pwsh -File verify.ps1</code></li>
+        </ul>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- SCREENSHOTS -->
+<section class="section alt" id="screens">
+  <div class="container">
+    <div class="sec-head reveal">
+      <span class="eyebrow">界面</span>
+      <h2>长什么样</h2>
+      <p>四张图来自 1.8.17 的真实前端渲染，演示数据为虚构片名，不含任何真实视频源。</p>
+    </div>
+    <div class="shots reveal">
+      <div class="shot-tabs" role="tablist" aria-label="界面截图切换">
+        <button class="shot-tab" role="tab" type="button" data-shot="home" aria-selected="true" aria-controls="shot-img">首页</button>
+        <button class="shot-tab" role="tab" type="button" data-shot="category" aria-selected="false" aria-controls="shot-img" tabindex="-1">分类</button>
+        <button class="shot-tab" role="tab" type="button" data-shot="detail" aria-selected="false" aria-controls="shot-img" tabindex="-1">详情</button>
+        <button class="shot-tab" role="tab" type="button" data-shot="player" aria-selected="false" aria-controls="shot-img" tabindex="-1">播放器</button>
+      </div>
+      <div class="shot-stage">
+        <img id="shot-img" src="assets/img/shot-home.png" width="2560" height="1600" alt="UZ Lite 首页截图" loading="lazy">
+        <div class="shot-cap">
+          <span><b id="shot-title">首页 · 继续观看 + 多源最近更新</b></span>
+          <span id="shot-desc" style="text-align:right;max-width:42em">4 个演示源并发返回，快源先出；继续观看卡片一键续播上次的集数与进度。</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- PERF -->
+<section class="section" id="perf">
+  <div class="container">
+    <div class="sec-head reveal">
+      <span class="eyebrow">性能</span>
+      <h2>数字都是本机实测</h2>
+      <p>数据来自仓库内的 BENCHMARK.md / OPTIMIZE.md，可在同一台机器上用 <code>verify.ps1</code> 复现。</p>
+    </div>
+    <div class="perf-wrap reveal">
+      <table class="perf">
+        <thead>
+          <tr><th>指标</th><th>UZ Lite</th><th>对照</th><th>说明</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>发布包体积</td><td class="good">3.6 MB</td><td class="dim">原版约 29 MB</td><td class="dim">单文件 EXE，不含系统 WebView2</td></tr>
+          <tr><td>冷启动首个可见窗口</td><td class="good">平均 58 ms</td><td class="dim">原版 Flutter 典型 1–3 s</td><td class="dim">静默测量，不抢占前台</td></tr>
+          <tr><td>10 源并发采集 240 条</td><td class="good">47 ms</td><td class="dim">串行 423 ms</td><td class="dim">本地靶标，加速约 9x</td></tr>
+          <tr><td>JSON 解析（只取所需字段）</td><td class="good">342k → 488k 条/秒</td><td class="dim">完整解析基线</td><td class="dim">零拷贝借用，生产路径 2.5–2.7x</td></tr>
+          <tr><td>常驻内存</td><td class="good">约 60 MB</td><td class="dim">—</td><td class="dim">空载 + 常规浏览</td></tr>
+          <tr><td>核心链路代码</td><td class="good">约 1,900 行</td><td class="dim">原版数十万行 Dart</td><td class="dim">Rust + 原生 JS，零框架、零构建</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="perf-note reveal">「对照」列为 README 记录的原版基线，用于说明量级，不代表对所有硬件环境的承诺。</p>
+  </div>
+</section>
+
+<!-- DOWNLOAD -->
+<section class="section alt" id="download">
+  <div class="container">
+    <div class="sec-head reveal">
+      <span class="eyebrow">下载</span>
+      <h2>下载即用，不内置任何内容源</h2>
+      <p>单个 EXE，双击运行。首次打开是空白首页，添加你自己的视频源后才会出现内容。</p>
+    </div>
+    <div class="dl-grid">
+      <div class="dl-card reveal">
+        <h3>UZ Lite <span data-dl-version>v1.8.17</span> · Windows</h3>
+        <p>2026-12-15 发布 · 3,769,344 字节 · 需要 Windows 10/11 64 位与系统自带的 WebView2 Runtime（Win11 已预装）。</p>
+        <div class="dl-actions">
+          <a class="btn btn-primary" href="https://github.com/Mazzzor/uz-lite/releases/download/v1.8.17/UZLite-1.8.17.exe" data-dl-link>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></svg>
+            下载 UZLite-1.8.17.exe
+          </a>
+          <a class="btn btn-ghost" id="dl-release-page" href="https://github.com/Mazzzor/uz-lite/releases/tag/v1.8.17" target="_blank" rel="noopener">查看 Release 说明</a>
+        </div>
+        <p id="dl-newer" hidden style="color:#7ee787;font-size:13.5px;margin:-8px 0 14px">检测到 GitHub 上有更新版本，上方按钮已指向最新 Release。</p>
+
+        <div class="hash-list" aria-label="文件校验值">
+          <div class="hash-row"><span class="k">MD5</span><code>f11a43c586d300ec3ba4ade0070b8bea</code><button class="copy-btn" type="button" data-copy="f11a43c586d300ec3ba4ade0070b8bea">复制</button></div>
+          <div class="hash-row"><span class="k">SHA256</span><code>2ccc0ea8a4aae7e8d05f3127d22b68eb95b7055ccfd2a8b1dfed28a87fac96ea</code><button class="copy-btn" type="button" data-copy="2ccc0ea8a4aae7e8d05f3127d22b68eb95b7055ccfd2a8b1dfed28a87fac96ea">复制</button></div>
+          <div class="hash-row"><span class="k">大小</span><code>3,769,344 字节</code><button class="copy-btn" type="button" data-copy="3769344">复制</button></div>
+        </div>
+        <p class="perf-note" style="margin-top:14px">应用内「设置 → 检查更新」会自动下载并校验大小、MD5 与 PE 头后替换当前 exe 并重启。</p>
+      </div>
+
+      <div>
+        <div class="side-card reveal d1">
+          <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M5 10l7-7 7 7"/><path d="M5 21h14"/></svg> 首次使用 · 三步</h4>
+          <div class="steps">
+            <div class="step"><span class="step-n">1</span><p><b>双击运行 UZLite-1.8.17.exe</b>首页默认为空，这是刻意设计。</p></div>
+            <div class="step"><span class="step-n">2</span><p><b>添加视频源</b>设置 / 管理视频源 → 新增，填写你自己的 JSON 或 XML 接口；或导入你自己的 TVBox 文件（JSON/XML 自动识别）。</p></div>
+            <div class="step"><span class="step-n">3</span><p><b>回到首页开始浏览</b>分类、搜索、多线路播放、续看与连播随即生效。</p></div>
+          </div>
+        </div>
+        <div class="side-card reveal d2">
+          <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg> 运行环境</h4>
+          <ul>
+            <li><b>系统：</b>Windows 10 / 11 64 位</li>
+            <li><b>依赖：</b>Microsoft Edge WebView2 Runtime（Win11 自带）</li>
+            <li><b>数据位置：</b><code>%LOCALAPPDATA%\UZLite\</code>（state.json、imgcache、seg）</li>
+            <li><b>网络：</b>自动跟随 Windows 系统代理，失败回退直连</li>
+            <li><b>来源：</b>已在 GitHub 开源，Tag <code>v1.8.17</code></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- CHANGELOG -->
+<section class="section" id="changelog">
+  <div class="container">
+    <div class="sec-head reveal">
+      <span class="eyebrow">版本历史</span>
+      <h2>还在高频迭代</h2>
+      <p>完整证据链与每版验证结果见仓库 <a href="https://github.com/Mazzzor/uz-lite/blob/main/QUALITY.md" target="_blank" rel="noopener">QUALITY.md</a>。</p>
+    </div>
+    <ol class="timeline reveal">
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.17</b><time datetime="2026-12-15">2026-12-15</time><span class="tl-badge">最新</span></div>
+        <p>更新下载跨页面保留进度，重试不重复生成进度条。播放线路仅接受 HTTP(S) 地址；保留备用接口错误、接口维护提示，永久错误不再重复请求同一操作。临时网络故障自动重试，404 等永久错误不重复请求同一接口。桌面测试自动读取项目版本。</p>
+      </li>
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.16</b><time datetime="2026-12-15">2026-12-15</time></div>
+        <p>详情与线路接口增加请求重试，并把失败原因直接显示在界面上（「未获取到播放线路：原因」/「无法打开这部影片：原因」），不再只提示一句模糊的失败。</p>
+      </li>
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.15</b><time datetime="2026-12-15">2026-12-15</time></div>
+        <p>新增在线更新：设置页「检查更新」或启动时查询 GitHub 最新 Release，显示版本说明，下载后校验大小 / MD5 / PE 头，确认后自动替换当前 exe 并重启；自动检查可关闭。新增诊断命令 <code>updcheck</code>。</p>
+      </li>
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.14</b><time datetime="2026-12-15">2026-12-15</time></div>
+        <p>保护收藏和历史关联；禁用源不再从收藏发起请求。修复重复编辑、残留查询条件、JSON 异常条目及搜索关闭提示。</p>
+      </li>
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.13</b><time datetime="2026-12-15">2026-12-15</time></div>
+        <p>同一接口可分别添加 JSON 和 XML，分类与搜索能力按源和格式独立记录。修复 XML 分类属性误读和 JSON 空值、数字导致的整页失败。搜索失败不再影响首页。</p>
+      </li>
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.12</b><time datetime="2026-12-15">2026-12-15</time></div>
+        <p>移除内置视频源、快捷预设、解析示例地址和演示自动采集；空配置下首页、分类、搜索不请求任何影视资源。</p>
+      </li>
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.11 – 1.8.9</b><time datetime="2026-12-15">2026-12-15</time></div>
+        <p>1.8.11：分片接近完成仍无法起播时就地恢复密钥/初始化段/缺失分片。1.8.10：修复分类切源、空线路错位、设置写入冲突等，TVBox 导入保留顺序与启用状态。1.8.9：起播后不再被预加载进度触发回退，播放器显示线路状态。</p>
+      </li>
+      <li class="tl-item">
+        <div class="tl-head"><b>1.8.8 – 1.8.0</b><time>2026-12-14</time></div>
+        <p>1.8.8 线路起播看门狗改为字节级进度；1.8.6 点播即记历史、新增「复制链接」；1.8.5 视频源请求跟随 Windows 系统代理；1.8.4 修复拖动音量条跳动；1.8.2 自定义连播等待与按影片续看；1.8.0 SegFast 2.0。</p>
+      </li>
+      <li class="tl-item note">
+        <div class="tl-head"><b>1.7.0 – 1.7.2</b><time>更早</time></div>
+        <p>Rust 主程序复用库实现、结构化持久化与原子写盘、逐源接口格式、解析播放与原线路回退。</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<!-- FAQ -->
+<section class="section alt" id="faq">
+  <div class="container">
+    <div class="sec-head reveal">
+      <span class="eyebrow">常见问题</span>
+      <h2>你可能想问</h2>
+    </div>
+    <div class="faq-grid reveal">
+      <details class="faq" open>
+        <summary>UZ Lite 内置视频源或影片吗？</summary>
+        <div class="faq-body">
+          <p>不内置。从 1.8.12 起已移除所有内置视频源、快捷预设、解析示例地址和演示自动采集；空配置下首页、分类、搜索不会向任何影视资源发请求。</p>
+          <p>你需要添加自己的 JSON / XML 接口，或导入你自己的 TVBox 配置。</p>
+        </div>
+      </details>
+      <details class="faq">
+        <summary>支持哪些接口格式？</summary>
+        <div class="faq-body">
+          <p>JSON（macCMS 风格）与 XML，自动按返回内容识别，不需要手动指定。同一接口可分别以两种格式添加两份源，分类与搜索能力各自独立记录。</p>
+        </div>
+      </details>
+      <details class="faq">
+        <summary>为什么我的某个源打不开 / 加载很慢？</summary>
+        <div class="faq-body">
+          <p>打开「设置 → 诊断」可看源健康快照与网络路由表。源站 429 限流或超时不会拖垮其他源，失败原因会显示在播放页和详情页上。</p>
+          <p>如果源只能经代理访问，开启系统代理（如 v2rayN）后 UZ Lite 会自动跟随，并记住上次成功的通道。</p>
+        </div>
+      </details>
+      <details class="faq">
+        <summary>播放进度、收藏和历史存在哪？会同步到云端吗？</summary>
+        <div class="faq-body">
+          <p>全部存在本机 <code>%LOCALAPPDATA%\UZLite\state.json</code>（另有 .bak 备份）。不上传、不联网同步。写盘采用临时文件 + 原子替换，异常断电最多丢失最后一段播放进度。</p>
+        </div>
+      </details>
+      <details class="faq">
+        <summary>怎么升级到新版本？</summary>
+        <div class="faq-body">
+          <p>启动时会自动检查更新（可在设置里关闭），也可在「设置 → 检查更新」手动触发。下载完成后校验大小、MD5 与 PE 头，确认后自动替换当前 exe 并重启；离开设置页下载仍会继续。</p>
+          <p>也可以直接在本页下载新版 EXE 覆盖旧文件——已有源、收藏和历史会沿用，不会删除。</p>
+        </div>
+      </details>
+      <details class="faq">
+        <summary>Windows 提示「未知发布者」怎么办？</summary>
+        <div class="faq-body">
+          <p>个人项目未做商业代码签名，SmartScreen 可能会拦截。核对本页给出的 MD5 / SHA256 后，点「更多信息 → 仍要运行」即可；如校验不对请不要运行。</p>
+        </div>
+      </details>
+      <details class="faq">
+        <summary>能在手机、macOS 或 Linux 上用吗？</summary>
+        <div class="faq-body">
+          <p>目前只发布 Windows 版（依赖 WebView2）。源码在 GitHub 公开，理论上可在其他平台自行编译，但官方未提供预编译包。</p>
+        </div>
+      </details>
+      <details class="faq">
+        <summary>许可和二次分发？</summary>
+        <div class="faq-body">
+          <p>README 写明为「个人学习 / 自用项目，未附商业许可」。请仅用于个人学习，不用于商业分发；二次分发前请先联系作者。</p>
+        </div>
+      </details>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="foot-grid">
+      <div class="foot-about">
+        <a class="brand" href="#top"><img src="assets/img/favicon.png" alt="" width="28" height="28"> UZ Lite <small>高效影视聚合</small></a>
+        <p>Rust + Tauri 2 + WebView2 影视聚合桌面端。源码、构建脚本与每一版的验证记录都在 GitHub。</p>
+        <p class="disclaimer">免责声明：UZ Lite 不提供、不内置、不托管任何视频内容或解析服务，仅作为本地客户端使用用户自行添加的接口。使用本软件产生的任何内容与行为由使用者自行负责；请遵守你所在地区的法律法规，支持正版。页面中的演示片名均为虚构。</p>
+      </div>
+      <div class="foot-col">
+        <h5>站内</h5>
+        <a href="#features">特性</a>
+        <a href="#screens">界面截图</a>
+        <a href="#perf">性能</a>
+        <a href="#download">下载与校验</a>
+        <a href="#changelog">版本历史</a>
+        <a href="#faq">常见问题</a>
+      </div>
+      <div class="foot-col">
+        <h5>GitHub</h5>
+        <a href="https://github.com/Mazzzor/uz-lite" target="_blank" rel="noopener">仓库首页</a>
+        <a href="https://github.com/Mazzzor/uz-lite/releases" target="_blank" rel="noopener">全部 Release</a>
+        <a href="https://github.com/Mazzzor/uz-lite/blob/main/README.md" target="_blank" rel="noopener">README</a>
+        <a href="https://github.com/Mazzzor/uz-lite/blob/main/QUALITY.md" target="_blank" rel="noopener">QUALITY.md 验证记录</a>
+        <a href="https://github.com/Mazzzor/uz-lite/issues" target="_blank" rel="noopener">反馈问题</a>
+      </div>
+    </div>
+    <div class="foot-bottom">
+      <span>© <span id="year">2026</span> UZ Lite · 个人学习 / 自用项目，未附商业许可</span>
+      <span>静态站点 · 无统计脚本 · 无 Cookie</span>
+    </div>
+  </div>
+</footer>
+
+<script src="assets/js/site.js" defer></script>
+</body>
+</html>
