@@ -1,6 +1,6 @@
 [package]
 name = "uzlite"
-version = "1.8.18"
+version = "1.8.19"
 edition = "2024"
 
 [build-dependencies]

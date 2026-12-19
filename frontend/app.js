@@ -1,5 +1,5 @@
 // UZ Lite 前端 —— 零框架、零构建，直接调用 Rust 命令
-const invoke = window.__TAURI_INTERNALS__.invoke;
+const invoke = (cmd,args) => HG.dispatch(cmd,args,STATE?.sources || []);
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
@@ -1146,7 +1146,9 @@ async function openPlayer(v, title, record = library.recent(v)) {
       });
       buttons[i].scrollIntoView({block:'nearest',inline:'nearest'});
       const ep = eps[i];
-      playURL(ep.url, ep.title, name, position);
+      const ready = ep.prepared;
+      delete ep.prepared;
+      playURL(ready || ep.url, ep.title, name, position, ready ? null : ep.resolve);
     };
     buttons.forEach((b,i) => b.onclick = () => select(i));
     autoCollapseEpisodes(eps.length);
@@ -1189,12 +1191,20 @@ async function openPlayer(v, title, record = library.recent(v)) {
       : (STATE.settings.history ? record?.progress || 0 : 0);
     if (!prev) showStage('正在重新获取播放线路…', true);
     try {
+      const refreshSeq = playSeq;
       const fresh = await invoke('play_lines', { sourceName: v.source, id: v.id });
-      if (session !== playerSeq) return;
+      if (session !== playerSeq || refreshSeq !== playSeq) return;
       if (!fresh.length) {
         if (!prev) showStage('未获取到播放线路，请返回后换源', false);
         toast('刷新失败：未获取到播放线路');
         return;
+      }
+      const eps = fresh[0]?.episodes || [];
+      const ep = eps[episodeIndex(eps, wantedEp)] || eps[0];
+      if (ep?.resolve) {
+        const oldSeq = playSeq;
+        ep.prepared = await ep.resolve();
+        if (session !== playerSeq || oldSeq !== playSeq) return;
       }
       lines = fresh;
       const index = setLineOptions(lineName, previousIndex);
@@ -1398,12 +1408,23 @@ function isHlsUrl(raw) {
 
 let playSeq = 0;
 
-async function playURL(original, title, line, resume) {
+async function playURL(original, title, line, resume, resolve) {
   stopMedia();
   const seq = playSeq;
   const video = $('#video');
   const position = resume ?? library.progress(playerCtx, title);
   playback = { title, line, src: original, resume: position, started: false, savedAt: 0, last: null };
+  if (resolve) {
+    setCopySource('');
+    showStage('正在获取本集播放地址…', true);
+    try { original = await resolve(); }
+    catch (err) {
+      if (seq === playSeq) showStage('获取地址失败：' + errText(err), false);
+      return;
+    }
+    if (seq !== playSeq) return;
+    playback.src = original;
+  }
   setCopySource(original);
   // 换集必须清掉上一集的模糊背景，否则会残留上一个画面的残影
   const stageEl = video.closest('.stage');
@@ -2082,7 +2103,7 @@ async function renderSettings() {
         <span class="drag">⋮⋮</span>
         <input type="checkbox" data-en="${i}" ${x.enabled ? 'checked' : ''}>
         <div class="src-main">
-          <div class="src-title">${esc(disp)}<span class="source-format">${x.format === 'xml' ? 'XML' : x.format === 'json' ? 'JSON' : '自动'}</span>${x.group ? `<span class="grp">${esc(x.group)}</span>` : ''}</div>
+          <div class="src-title">${esc(disp)}<span class="source-format">${HG.matches(x.api) ? 'HG' : x.format === 'xml' ? 'XML' : x.format === 'json' ? 'JSON' : '自动'}</span>${x.group ? `<span class="grp">${esc(x.group)}</span>` : ''}</div>
           <div class="src-url" title="${esc(x.api)}">${esc(x.api)}</div>
         </div>
         <span class="lat" id="lat-${i}">—</span>

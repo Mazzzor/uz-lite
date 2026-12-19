@@ -53,6 +53,11 @@ function sourceEditor(current, sources, commit) {
   const infer = () => apiInput.value.match(/(?:\/at\/|[?&]at=)(xml|json)(?=\/|[?&#]|$)/i)?.[1]?.toLowerCase();
   const tip = () => {
     const hint = infer();
+    if (HG.matches(apiInput.value.trim())) {
+      picker.value = 'auto';
+      form.querySelector('#format-tip').textContent = '已识别 HG 1.0.9 视频插件，使用内置适配器，不执行远程脚本。';
+      return;
+    }
     form.querySelector('#format-tip').textContent = picker.value === 'auto'
       ? (hint ? '地址标注为 ' + hint.toUpperCase() + '，将按实际响应识别。' : '按接口实际返回的内容解析。')
       : '使用 ' + picker.value.toUpperCase() + ' 解析。若返回其他格式，测速会显示原因。';

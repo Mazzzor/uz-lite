@@ -3533,7 +3533,7 @@ dependencies = [
 
 [[package]]
 name = "uzlite"
-version = "1.8.18"
+version = "1.8.19"
 dependencies = [
  "base64 0.22.1",
  "futures",

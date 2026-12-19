@@ -2,6 +2,7 @@
 // 双击 exe 会先弹一个黑色 cmd 窗口。debug 构建保留控制台便于看 println。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod hg;
 use model::{PlayLine, Record, Settings, Source, VodClass, VodView};
 use tauri::Manager;
 use uzlite::{adfilter, health, imgcache, model, net, parseapi, store, vod};
@@ -485,6 +486,7 @@ fn main() {
             import_tvbox,
             export_tvbox,
             reorder_sources,
+            hg::hg_request,
             test_source,
             set_parses,
             test_parse,
