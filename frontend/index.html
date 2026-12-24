@@ -5,35 +5,82 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UZ Lite</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="cinema.css">
 </head>
 <body>
+<template id="welcome-art"><svg aria-hidden="true" class="vista" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 324">
+<defs>
+ <linearGradient id="dusk" x2="0" y2="1"><stop stop-color="#2a4f70"/><stop offset=".4" stop-color="#659ac9"/><stop offset=".76" stop-color="#ef929e"/><stop offset="1" stop-color="#ffca98"/></linearGradient>
+ <linearGradient id="water" x2="0" y2="1"><stop stop-color="#e58f9c"/><stop offset=".35" stop-color="#527a9d"/><stop offset="1" stop-color="#213a4f"/></linearGradient>
+ <linearGradient id="rock" x2=".1" y2="1"><stop stop-color="#486e90"/><stop offset="1" stop-color="#1d3346"/></linearGradient>
+ <linearGradient id="front" x2="0" y2="1"><stop stop-color="#253f55"/><stop offset="1" stop-color="#0d1117"/></linearGradient>
+ <radialGradient id="mist"><stop stop-color="#81c4ff" stop-opacity=".46"/><stop offset="1" stop-color="#4597de" stop-opacity="0"/></radialGradient>
+ <radialGradient id="fade"><stop offset=".5" stop-color="white"/><stop offset="1"/></radialGradient>
+ <mask id="edge"><ellipse cx="400" cy="184" rx="398" ry="155" fill="url(#fade)"/></mask>
+ <clipPath id="screen"><rect x="236" y="64" width="328" height="194" rx="13"/></clipPath>
+ <pattern id="holes" width="18" height="12" patternUnits="userSpaceOnUse"><rect x="3" y="2" width="10" height="6" rx="1.7" fill="#111b24"/></pattern>
+ <path id="pine" d="M0 0l-6 16 3-1-8 14 5-2-9 16 7-3-11 18 10-4-14 20 20-4v12h6V70l20 4-13-20 9 4-11-18 7 3-9-16 5 2-8-14 3 1Z"/>
+ <path id="star" d="M0-7Q.8-.8 6 0Q.8.8 0 7Q-.8.8-6 0Q-.8-.8 0-7" fill="#dff0ff"/>
+ <g id="trees"><use href="#pine" transform="translate(0 16) scale(.7)"/><use href="#pine" x="18"/><use href="#pine" transform="translate(38 28) scale(.66)"/><use href="#pine" transform="translate(49 37) scale(.53)"/></g>
+</defs>
+<ellipse cx="400" cy="161" rx="380" ry="161" fill="url(#mist)"/>
+<g mask="url(#edge)">
+ <path fill="#253b4f" d="M0 205l91-30 26 9 49-31 31 9 57-57 176 99 90-44 96-41 42 39 24-7 118 67v105H0Z"/>
+ <path fill="#33506a" d="M0 229l140-62 23 14 28-9 31 4 120-48 118-6 108 66 54-31 56 39 122-20v120H0Z"/>
+</g>
+<g fill="#b1d5f5"><circle cx="138" cy="128" r="1.5"/><circle cx="305" cy="28" r="1.3"/><circle cx="462" cy="21" r="1.3"/><circle cx="649" cy="94" r="1.6"/><circle cx="608" cy="51" r="1"/><circle cx="172" cy="85" r="1"/></g>
+<use href="#star" x="193" y="111"/><use href="#star" x="511" y="32"/><use href="#star" x="613" y="80"/><use href="#star" x="273" y="42"/>
+<path d="M104 143l112-62m416 43 48-25" stroke="#b1dbff" stroke-linecap="round" opacity=".32"/>
+<rect x="226" y="42" width="348" height="238" rx="22" fill="#304a60" stroke="#8bb5da" stroke-width="1.4"/>
+<path d="M242 48h316v12H242zM242 264h316v12H242z" fill="url(#holes)"/>
+<g clip-path="url(#screen)">
+ <rect x="236" y="64" width="328" height="194" fill="url(#dusk)"/>
+ <circle cx="400" cy="161" r="72" fill="#ffb69e" opacity=".17"/>
+ <circle cx="400" cy="161" r="57" fill="#ffd3ad" opacity=".32"/>
+ <circle cx="400" cy="161" r="47" fill="#ffe0b6"/>
+ <path fill="#eca3b0" d="M228 128l74-5 34 6-58 2zm217-16 48-6 64 7zm-180-8 33-4 45 5z" opacity=".6"/>
+ <path fill="#64839e" d="M235 171l33-17 14 3 40-19 29 21 17 5 38 29 63-50 19 4 25-17 58 41v50H236Z"/>
+ <path fill="url(#rock)" d="M229 139l43 20 14-2 27 16 21-5 59 30 42-14 47-26 15 2 46-30 24 14v70H231Z"/>
+ <path d="M236 195h328v68H236z" fill="url(#water)"/>
+ <path stroke="#ffc6ac" stroke-linecap="round" stroke-width="2" d="M372 197h57m-70 5h42m9 0h18m-47 6h36m-48 7h19m7 0h38m-48 7h26m-51 7h62m-33 8h16" opacity=".8"/>
+ <path fill="#22394e" d="M236 157l96 40 30 5-126 6zm328 7-58 11-44 19-34 4 136 9Z"/>
+ <g fill="#294257"><use href="#trees" transform="translate(276 140) scale(.6)"/><use href="#trees" transform="translate(520 151) scale(-.44 .44)"/></g>
+ <path d="M306 110q8-3 13 4 2-9 12-9m141 20q6-3 10 2 1-7 8-8" fill="none" stroke="#3b5973" stroke-width="2"/>
+ <path d="M389 143q0-5 5-2l27 17q5 3 0 6l-27 17q-5 3-5-2Z" fill="#354a5c"/>
+</g>
+<g mask="url(#edge)" fill="url(#front)">
+ <path d="M0 182l120-9 115 41 62 9 67 28 36 12 57-16 46-27 92-17 135-48 80 4v178H0Z"/>
+ <g fill="#1f3447"><use href="#trees" transform="translate(158 142) scale(1.28)"/><use href="#trees" transform="translate(642 138) scale(-1.3 1.3)"/><use href="#trees" transform="translate(228 174) scale(.89)"/><use href="#trees" transform="translate(566 177) scale(-.8 .8)"/></g>
+ <g fill="#16232e"><use href="#trees" transform="translate(175 180) scale(1.4)"/><use href="#trees" transform="translate(602 158) scale(-1.5 1.5)"/><use href="#trees" transform="translate(251 213) scale(.8)"/><use href="#trees" transform="translate(518 201) scale(-.92 .92)"/></g>
+ <path fill="#121b23" d="M0 216l194 20 48 3 92 41 77 12 88-38 58-8 145-32 100 4v134H0Z"/>
+</g></svg></template>
 <div id="app">
-  <header id="topbar">
-    <div class="brand" data-nav="home">UZ<span>Lite</span></div>
-    <nav>
-      <button data-nav="home" class="active">首页</button>
-      <button data-nav="cat">分类</button>
-      <button data-nav="search">搜索</button>
-      <button data-nav="history">历史</button>
-      <button data-nav="fav">收藏</button>
-      <button data-nav="settings">设置</button>
+  <header id="topbar" data-tauri-drag-region>
+    <button class="brand" data-nav="home" aria-label="UZ Lite 首页"><svg aria-hidden="true" viewBox="0 0 40 40"><defs><linearGradient id="logo" x2="1" y2="1"><stop stop-color="#65c6ff"/><stop offset="1" stop-color="#1685ee"/></linearGradient></defs><rect x="1" y="1" width="38" height="38" rx="12" fill="url(#logo)"/><path d="M11 12v9a9 9 0 0 0 14 7.5" fill="none" stroke="#fff" stroke-width="3.8" stroke-linecap="round"/><path d="M19 10.5Q17 9 17 12v10q0 3 2 1.5l10-5.3q2-1.2 0-2.5Z" fill="white"/></svg>UZ<span>Lite</span></button>
+    <nav data-tauri-drag-region>
+      <button data-nav="home" class="active"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z"/></svg>首页</button>
+      <button data-nav="cat"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>分类</button>
+      <button data-nav="search"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5"/></svg>搜索</button>
+      <button data-nav="history"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4v6h6M3.5 9a9 9 0 1 1 .5 7M12 7v5l3 2"/></svg>历史</button>
+      <button data-nav="fav"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.9 5.9 6.6 1-4.8 4.6 1.2 6.5-5.9-3.1L6.1 21l1.2-6.5-4.8-4.6 6.6-1Z"/></svg>收藏</button>
+      <button data-nav="settings"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h4m6 0h8M3 17h9m6 0h3M13 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm5 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg>设置</button>
     </nav>
-    <div class="top-actions">
+    <div class="top-actions" data-tauri-drag-region>
       <button id="upd-badge" class="badge upd" hidden title="发现新版本，点击到设置里更新"></button>
-      <span id="src-count" class="badge">-- 源</span>
+      <button id="src-count" class="badge" title="管理视频源">-- 源</button>
     </div>
   </header>
 
-  <main id="view"></main>
+  <div id="content-scroll"><main id="view"></main></div>
 
   <div id="toast" role="status" aria-live="polite"></div>
 </div>
 
 <!-- 播放器遮罩 -->
 <div id="player" class="player hidden">
-  <div class="player-bar">
+  <div class="player-bar" data-tauri-drag-region>
     <button id="p-back">← 返回</button>
-    <span id="p-title"></span>
+    <span id="p-title" data-tauri-drag-region></span>
     <span id="p-route" role="status" hidden></span>
     <select id="p-line" aria-label="播放线路"></select>
     <button id="p-fav">☆ 收藏</button>
@@ -117,6 +164,7 @@
 <script src="library.js"></script>
 <script src="segfast.js"></script>
 <script src="episodes.js"></script>
+<script src="frame.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

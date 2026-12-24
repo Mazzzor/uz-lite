@@ -234,7 +234,7 @@ pub async fn check() -> Result<UpdateInfo, String> {
             .get(LATEST_API)
             .header("User-Agent", UA)
             .header("Accept", "application/vnd.github+json")
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(8))
             .send()
             .await;
         match res {
@@ -246,7 +246,14 @@ pub async fn check() -> Result<UpdateInfo, String> {
                     .map_err(|e| format!("读取更新信息失败：{}", e.without_url()))?;
                 return parse_release(&body, &current);
             }
+            Ok(r) if r.status().as_u16() == 429 ||
+                (r.status().as_u16() == 403 && r.headers().get("x-ratelimit-remaining").is_some_and(|v| v == "0")) =>
+            {
+                return Err("GitHub 请求次数已达上限，请稍后再试".into());
+            }
             Ok(r) => last = format!("HTTP {}", r.status().as_u16()),
+            Err(e) if e.is_timeout() => last = "请求超时，请检查网络后重试".into(),
+            Err(e) if e.is_connect() => last = "连接失败，请检查网络或代理设置".into(),
             Err(e) => last = e.without_url().to_string(),
         }
     }

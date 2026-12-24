@@ -1068,6 +1068,35 @@ class Flows(unittest.TestCase):
         self.p.keyboard.press("Escape")
         self.assertEqual(self.p.locator("#srcs .src-item").count(),1)
 
+    def test_scroll_starts_below_frame(self):
+        self.nav("settings")
+        self.p.wait_for_selector("#save")
+        for width,height in [(900,600),(1280,800)]:
+            self.p.set_viewport_size(dict(width=width,height=height))
+            self.assertTrue(self.js('''()=>{const area=$('#content-scroll'),bar=$('#topbar');
+                area.scrollTop=250;
+                return area.scrollTop>0 && window.scrollY===0 &&
+                  area.getBoundingClientRect().top===bar.getBoundingClientRect().bottom &&
+                  bar.getBoundingClientRect().top===0 && area.scrollWidth===area.clientWidth}'''))
+        self.nav("home")
+        self.assertEqual(self.js("$('#content-scroll').scrollTop"),0)
+
+    def test_welcome_shortcuts_and_settings_layout(self):
+        self.js("state.sources=STATE.sources=[];sourceCount()")
+        for width,height in [(900,600),(1280,800)]:
+            self.p.set_viewport_size(dict(width=width,height=height))
+            self.nav("home")
+            self.assertGreater(self.p.locator(".vista").bounding_box()["height"], 160)
+            self.assertTrue(self.js("document.body.scrollWidth<=innerWidth && document.body.scrollHeight<=innerHeight"))
+            self.click("#quick-add")
+            self.p.wait_for_selector("dialog[open]")
+            self.click("#source-cancel")
+            self.assertTrue(self.js("document.body.scrollWidth<=innerWidth"))
+            self.assertEqual(self.p.locator(".settings-index button").count(),8)
+            self.click("#src-count")
+            self.p.wait_for_selector("#add-src")
+            self.assertTrue(self.js("$('#add-src').getBoundingClientRect().top>=$('#topbar').getBoundingClientRect().bottom"))
+
     def test_empty_catalog_never_requests_resources(self):
         self.js("state.sources=STATE.sources=[];state.history=STATE.history=[];calls.length=0")
         for tab in ("home","cat","search"):
@@ -1187,6 +1216,25 @@ class Flows(unittest.TestCase):
         self.assertEqual(dl["size"], 3635200)
         # 触发更新后徽标收起
         self.assertTrue(self.js("document.querySelector('#upd-badge').hidden"))
+
+    def test_update_shared_across_pages(self):
+        self.nav("settings")
+        self.js("window.nChecks=0;window.route={update_check:()=>new Promise(r=>{window.nChecks++;window.finishCheck=r})};checkUpdate();checkUpdate();void 0")
+        self.p.wait_for_function("window.nChecks===1")
+        self.nav("home")
+        self.nav("settings")
+        self.assertTrue(self.p.is_disabled("#upd-check"))
+        self.js("finishCheck({current:'2.0.0',latest:'1.8.19',has_update:false})")
+        self.p.wait_for_function("document.querySelector('#upd-box').innerText.includes('无需更新')")
+        self.assertIn("上次检查成功", self.p.inner_text("#upd-status"))
+        self.assertEqual(self.js("window.nChecks"), 1)
+
+    def test_update_missing_package(self):
+        self.js("window.route={update_check:()=>({current:'1',latest:'2',has_update:true})}")
+        self.nav("settings")
+        self.click("#upd-check")
+        self.p.wait_for_function("document.querySelector('#upd-box').innerText.includes('暂未提供')")
+        self.assertEqual(self.p.locator("#upd-go").count(), 0)
 
     def test_update_check_when_up_to_date(self):
         p = self.p

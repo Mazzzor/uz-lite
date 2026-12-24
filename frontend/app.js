@@ -28,7 +28,9 @@ function writeSettings(job) {
 }
 
 function sourceCount() {
-  $('#src-count').textContent = `已启用 ${STATE.sources.filter(s => s.enabled).length} 个源`;
+  const count = STATE.sources.filter(s => s.enabled).length;
+  $('#src-count').textContent = `已启用 ${count} 个源`;
+  $('#src-count').classList.toggle('connected', count > 0);
 }
 
 // 「复制链接」按钮只在知道当前集地址后可用：加载中保持禁用，避免点了收到「没有可复制链接」的误导提示。
@@ -158,10 +160,21 @@ function appendCatalog(grid, hint) {
 }
 
 function noSourcePage(title) {
-  const message = STATE.sources.length ? '所有视频源均已停用。' : '尚未添加视频源。本软件不提供影视资源。';
-  $('#view').innerHTML = `<div class="page-title">${title}</div>
-    <div class="empty">${message} <button id="diag-set" class="chip">管理视频源</button></div>`;
+  const disabled = STATE.sources.length > 0;
+  $('#view').innerHTML = `<section class="welcome" aria-label="${title}">
+    ${$('#welcome-art').innerHTML}
+    <h1>${disabled ? '所有视频源均已停用' : '尚未添加视频源'}</h1>
+    <p>${disabled ? '启用一个视频源，即可继续浏览和搜索影片。' : '添加自己的视频源，开始浏览和搜索影片。本软件不提供影视资源。'}</p>
+    <div class="welcome-actions">
+      ${disabled ? '' : '<button id="quick-add"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16M4 12h16"/></svg>添加视频源</button>'}
+      <button id="diag-set"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h4m6 0h8M3 17h9m6 0h3M13 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm5 10a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg>管理视频源</button>
+    </div>
+  </section>`;
   bindDiagnosis();
+  if (!disabled) $('#quick-add').onclick = async () => {
+    await openSources();
+    if (currentView === 'settings') $('#add-src')?.click();
+  };
 }
 
 async function renderHome() {
@@ -221,10 +234,12 @@ function bindDiagnosis() {
       if (seq === catalogSeq) renderHome();
     } catch (err) { if (seq === catalogSeq) toast('刷新失败：' + err); }
   };
-  if ($('#diag-set')) $('#diag-set').onclick = async () => {
-    await nav('settings');
-    $('#add-src')?.closest('.setting-group')?.scrollIntoView({block:'center'});
-  };
+  if ($('#diag-set')) $('#diag-set').onclick = openSources;
+}
+
+async function openSources() {
+  await nav('settings');
+  $('#add-src')?.closest('.setting-group')?.scrollIntoView({block:'start'});
 }
 
 // 骨架卡片：立即给出视觉反馈，避免白屏等待
@@ -949,7 +964,7 @@ async function loadPage() {
   if ($('#pg-input')) $('#pg-input').onkeydown = e => { if (e.key === 'Enter') jump(); };
 }
 
-function scrollTop() { window.scrollTo({ top: 0, behavior: 'smooth' }); }
+function scrollTop() { $('#content-scroll').scrollTo({ top: 0, behavior: 'smooth' }); }
 
 function renderSearch() {
   if (!STATE.sources.some(s => s.enabled)) return noSourcePage('搜索');
@@ -1025,7 +1040,7 @@ async function openDetail(v) {
   const view = $('#view');
   const previous = currentView;
   const focus = document.activeElement;
-  const y = window.scrollY;
+  const y = $('#content-scroll').scrollTop;
   const fragment = document.createDocumentFragment();
   fragment.append(...view.childNodes);
   const seq = ++viewSeq;
@@ -1033,7 +1048,7 @@ async function openDetail(v) {
   detailItem = v;
   view.innerHTML = `<div class="page-title"><button class="chip" id="detail-back">← 返回</button> ${esc(v.name)}</div>
     <div id="detail"><div class="empty"><span class="spin"></span> 获取详情…</div></div>`;
-  window.scrollTo(0,0);
+  $('#content-scroll').scrollTo(0,0);
   $('#detail-back').onclick = () => {
     ++viewSeq;
     currentView = previous;
@@ -1044,7 +1059,7 @@ async function openDetail(v) {
       renderContinue();
     }
     if (focus?.isConnected) focus.focus({preventScroll:true});
-    window.scrollTo(0,y);
+    $('#content-scroll').scrollTo(0,y);
   };
   $('#detail-back').focus();
   let d, dErr = '';
@@ -1631,14 +1646,19 @@ function loadMedia(original, parsed, fallbackReason = '') {
   } catch { fail(); }
 }
 
+function emptyLibrary(tab, title, hint) {
+  const icon = $('nav [data-nav="' + tab + '"] svg').outerHTML;
+  return `<section class="empty library-empty">${icon}<h2>${title}</h2><p>${hint}</p></section>`;
+}
+
 function renderHistory() {
   const list = STATE.history;
   $('#view').innerHTML = `<div class="page-title">观看历史 <small>${list.length} 部</small></div>
     ${!STATE.settings.history ? '<p class="hint-line">已暂停记录观看历史</p>' : ''}
     ${list.length ? `<div id="recs">${list.map(r=>`<div class="list-row">
       <img data-cover="${esc(r.pic)}" data-name="${esc(r.name)}">
-      <button class="info"><b>${esc(r.name)}</b><p>${esc(library.episode(r))} · ${esc(r.source)} · ${r.progress >= 1 ? '已看完' : '已看 ' + Math.round(r.progress*100) + '%'}</p></button>
-      <button class="del">删除</button></div>`).join('')}</div><button id="clr" class="chip">清空历史</button>` : emptyHTML('还没有观看记录')}`;
+      <button class="info"><b>${esc(r.name)}</b><p>${esc(library.episode(r))} · ${esc(r.source)} · ${r.progress >= 1 ? '已看完' : '已看 ' + Math.round(r.progress*100) + '%'}</p><progress aria-label="观看进度" value="${Math.max(0,Math.min(1,Number(r.progress)||0))}" max="1"></progress></button>
+      <button class="del">删除</button></div>`).join('')}</div><button id="clr" class="chip">清空历史</button>` : emptyLibrary('history','还没有观看记录',STATE.settings.history ? '播放影片后，可以在这里继续上次的进度。' : '在设置中开启历史记录后，即可保存观看进度。')}`;
   hydrateCovers($('#view'));
   const remove = async key => {
     try {
@@ -1662,13 +1682,13 @@ function renderHistory() {
 function renderFav() {
   const list = STATE.favorites;
   $('#view').innerHTML = `<div class="page-title">我的收藏 <small>${list.length} 部</small></div>
-    ${list.length ? `<div class="grid">${list.map(cardHTML).join('')}</div>` : emptyHTML('还没有收藏')}`;
+    ${list.length ? `<div class="grid">${list.map(cardHTML).join('')}</div>` : emptyLibrary('fav','还没有收藏','在影片详情页点击「收藏」，就能在这里找到它。')}`;
   bindCards($('#view'), openDetail);
   hydrateCovers($('#view'));
 }
 
 // ---------- 在线更新（查询 GitHub 最新 Release） ----------
-let UPDATE = null;
+const UPDATE = {info:null, pending:null, error:'', checked:''};
 
 function fmtUpdateSize(n) {
   if (!n) return '';
@@ -1687,15 +1707,27 @@ function setUpdateBadge(info) {
 }
 
 // 返回 {…更新信息} 或 {error}，不抛异常：启动时的静默检查不该打断任何流程。
-async function checkUpdate() {
-  try {
-    const info = await invoke('update_check');
-    UPDATE = { info };
+function checkUpdate() {
+  if (UPDATE.pending) return UPDATE.pending;
+  if (['downloading','applying'].includes(updateJob?.phase)) return Promise.resolve(updateJob.info);
+  UPDATE.error = '';
+  UPDATE.pending = Promise.resolve().then(() => invoke('update_check')).then(info => {
+    if (!info?.latest || !info.current) throw new Error('版本信息不完整');
+    if (updateJob && (!info.has_update || info.latest !== updateJob.info.latest ||
+        info.asset_url !== updateJob.info.asset_url || info.asset_md5 !== updateJob.info.asset_md5)) updateJob = null;
+    UPDATE.info = info;
+    UPDATE.checked = new Date().toLocaleString('zh-CN', {hour12:false});
     setUpdateBadge(info);
     return info;
-  } catch (e) {
-    return { error: String(e) };
-  }
+  }).catch(e => {
+    UPDATE.error = String(e).replace(/^Error: /, '');
+    return {error:UPDATE.error};
+  }).finally(() => {
+    UPDATE.pending = null;
+    $('#upd-box')?.refresh?.();
+  });
+  $('#upd-box')?.refresh?.();
+  return UPDATE.pending;
 }
 
 // Keep the download independent of the lifetime of the settings page.
@@ -1838,7 +1870,7 @@ async function renderSettings() {
         <button class="mini" id="upd-check">检查更新</button></div>
       <div class="setting-row"><label>启动时自动检查更新<span class="hint">只向 GitHub 查询版本号与说明，不上传本地数据</span></label>
         <input type="checkbox" id="upd-auto" ${cfg.update_auto !== false ? 'checked' : ''}></div>
-      <div id="upd-box" class="upd-box" hidden></div>
+      <div id="upd-status" role="status" class="hint"></div><div id="upd-box" class="upd-box" hidden></div>
     </div>
     <div class="setting-group"><h3>缓存</h3>
       <div class="setting-row"><label>封面图缓存<span class="hint" id="imgc">读取中…</span></label>
@@ -1849,6 +1881,22 @@ async function renderSettings() {
         <button id="clr-seg" style="padding:8px 16px;border:1px solid var(--line);border-radius:8px;background:var(--card)">清除</button></div>
     </div>
     <button id="save" style="padding:12px 32px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-weight:700">保存设置</button>`;
+
+  const index = document.createElement('aside');
+  index.className = 'settings-index';
+  index.setAttribute('aria-label','设置目录');
+  for (const group of $$('#view .setting-group')) {
+    const jump = document.createElement('button');
+    jump.textContent = $('h3', group).firstChild.textContent.trim();
+    jump.onclick = () => {
+      group.scrollIntoView({block:'start'});
+      $('h3',group).tabIndex = -1;
+      $('h3',group).focus({preventScroll:true});
+    };
+    index.append(jump);
+  }
+  index.append($('#save'));
+  $('#view .page-title').after(index);
 
   // 缓存统计与清理
   (async () => {
@@ -1928,7 +1976,7 @@ async function renderSettings() {
       return;
     }
     if (!info.has_update) {
-      updBox.innerHTML = `<div class="upd-line ok">已是最新版本（当前 ${esc(info.current)}，GitHub 最新 ${esc(info.latest)}）</div>`;
+      updBox.innerHTML = `<div class="upd-line ok">${info.current === info.latest ? '已是最新版本' : '本地版本不低于发布版，无需更新'}（当前 ${esc(info.current)}，GitHub 最新 ${esc(info.latest)}）</div>`;
       return;
     }
     const when = info.published_at ? String(info.published_at).slice(0, 10) : '';
@@ -1936,23 +1984,34 @@ async function renderSettings() {
       <pre class="upd-notes">${esc(info.notes || '（该版本未附说明）')}</pre>
       <div class="upd-actions"><button class="mini" id="upd-go">下载并更新</button>
         <span class="hint">${fmtUpdateSize(info.asset_size)}</span></div><div id="upd-progress"></div>`;
-    $('#upd-go').onclick = () => startUpdate(info);
+    const go = $('#upd-go');
+    if (!info.asset_url) {
+      go.replaceWith('暂未提供 Windows 安装包，请稍后再检查');
+      return;
+    }
+    go.onclick = () => startUpdate(info);
     paintUpdateJob();
   };
-  $('#upd-check').onclick = async () => {
-    if (!updBox || ['downloading','applying'].includes(updateJob?.phase)) return;
-    $('#upd-check').disabled = true;
-    updBox.hidden = false;
-    updBox.innerHTML = '<div class="upd-line">正在向 GitHub 查询最新版本…</div>';
-    const info = await checkUpdate();
-    if (seq !== viewSeq) return;
-    $('#upd-check').disabled = false;
-    if (updateJob && !info.error && (info.asset_url !== updateJob.info.asset_url || !info.has_update)) updateJob = null;
-    updRender(updateJob?.info || info);
-    if (info.error && updateJob) toast('检查失败：' + info.error);
+  const check = $('#upd-check');
+  check.onclick = checkUpdate;
+  updBox.refresh = () => {
+    const pending = !!UPDATE.pending;
+    check.disabled = pending;
+    check.textContent = pending ? '检查中…' : UPDATE.error ? '重新检查' : '检查更新';
+    $('#upd-status').textContent = pending ? '正在查询 GitHub 发布版本…' :
+      UPDATE.checked ? '上次检查成功：' + UPDATE.checked : '';
+    updBox.hidden = true;
+    updBox.replaceChildren();
+    if (pending) return;
+    if (updateJob) updRender(updateJob.info);
+    else if (UPDATE.error) updRender({error:UPDATE.error});
+    else if (UPDATE.info) updRender(UPDATE.info);
+    if (UPDATE.error && updateJob) {
+      updBox.insertAdjacentHTML('afterbegin', '<div class="upd-line bad">检查失败：' + esc(UPDATE.error) + '</div>');
+    }
   };
-  if (updateJob) updRender(updateJob.info);
-  else if (UPDATE && UPDATE.info && UPDATE.info.has_update) updRender(UPDATE.info);
+  updBox.refresh();
+
 
   // Each preference is independent of the source lists. Preserve newer volume changes.
   let revision = 0;
@@ -2329,14 +2388,22 @@ function nav(v) {
   ++catalogSeq;
   detailItem = null;
   currentView = v;
-  window.scrollTo(0, 0);
-  $$('nav button').forEach(b => b.classList.toggle('active', b.dataset.nav === v));
+  $('#content-scroll').scrollTo(0, 0);
+  $$('nav button').forEach(b => {
+    b.classList.toggle('active', b.dataset.nav === v);
+    if (b.dataset.nav === v) b.setAttribute('aria-current','page');
+    else b.removeAttribute('aria-current');
+  });
   return ({home:renderHome, cat:renderCat, search:renderSearch, history:renderHistory, fav:renderFav, settings:renderSettings})[v]();
 }
 
 // ---------- 初始化 ----------
 $$('nav button, .brand').forEach(b => b.onclick = () => nav(b.dataset.nav));
-$('#upd-badge').onclick = () => nav('settings');
+$('#src-count').onclick = openSources;
+$('#upd-badge').onclick = async () => {
+  await nav('settings');
+  $('#upd-check')?.closest('.setting-group')?.scrollIntoView({block:'center'});
+};
 
 // 关闭播放器：停播 + 销毁 hls + 保存进度
 function closePlayer() {
