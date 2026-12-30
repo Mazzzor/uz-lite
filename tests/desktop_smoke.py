@@ -130,6 +130,20 @@ class Fixture(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if path == '/mixed-lines':
+            port = self.server.server_port
+            item = dict(vod_id=42, vod_name='混合线路', vod_play_from='A$$$B',
+                        vod_play_url=(f'第1集$http://127.0.0.1:{port}/original/index.m3u8'
+                                      f'$$$第1集$http://127.0.0.1:{port}/clip.webm'))
+            data = json.dumps(dict(code=1, total=1, pagecount=1, list=[item]),
+                              ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == '/line-test':
             query = parse_qs(urlsplit(self.path).query)
             action, case = query['ac'][0], query['ids'][0]
@@ -763,6 +777,14 @@ def mixed_audit(p, server):
         assert result == [count, ['tmp'] if case == 'denied' else []], result
     print('PASS clean query, isolated malformed JSON rows, boolean fields and JSON search denial')
 
+    ev("api=>invoke('set_sources',{sources:[{name:'mixedline',api,format:'json',enabled:true}]})",
+       f'http://127.0.0.1:{server.server_port}/mixed-lines')
+    mixed_lines = ev("""async()=>{
+        const d = await invoke('detail',{sourceName:'mixedline',id:'42'});
+        const l = await invoke('play_lines',{sourceName:'mixedline',id:'42'});
+        return [d.vod_play_from, l.length];}""")
+    assert mixed_lines == ['A', 1], mixed_lines
+    print('PASS detail line count matches m3u8-filtered play_lines (mixed m3u8+mp4)')
 
     ev("api=>invoke('set_sources',{sources:[{name:'probe',api,format:'json',enabled:true}]})",
        f'http://127.0.0.1:{server.server_port}/line-test')
@@ -863,8 +885,9 @@ def adapt_flow(p, base, port):
     dead = p.evaluate("async a=>await invoke('probe_source_urls',a)",
                       {'api': other_url, 'format': 'auto'})
     assert dead['best'] is None and dead['message'], dead
-    rep3 = p.evaluate("async()=>await invoke('adapt_source',{sourceName:'other'})")
-    assert rep3['updated'] is False and rep3['url'] == other_url, rep3
+    rep3 = p.evaluate("""async()=>{try{return await invoke('adapt_source',{sourceName:'other'})}
+        catch(e){return {error:String(e)}}}""")
+    assert 'error' in rep3 and '无法列出影片' in rep3['error'], rep3
     after = next(s for s in p.evaluate("invoke('get_state')")['sources'] if s['name'] == 'other')
     assert after['api'] == other_url and after['format'] == 'auto'
     print('PASS source adapt: probe picks search-capable /from/xml variant, adapt keeps linked data, no-op and failures untouched')

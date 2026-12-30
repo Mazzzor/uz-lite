@@ -923,6 +923,51 @@ class Flows(unittest.TestCase):
         self.p.wait_for_timeout(750)
         self.assertEqual(self.p.inner_text("#result .name"),"BBB")
 
+    def test_global_search_runs_all_enabled_sources_concurrently(self):
+        self.js("""() => {
+          STATE.sources = Array.from({length:10}, (_,i)=>({
+            name: i===0?'demo':'s'+i, label:'源'+i, enabled:true, api:'https://s'+i+'.invalid'
+          }));
+          state.sources = STATE.sources.map(x=>({...x}));
+          window.searchInflight=0; window.searchMax=0; window.searchCalls=[];
+          window.route={search:(args)=>{
+            window.searchCalls.push(args);
+            window.searchInflight++; window.searchMax=Math.max(window.searchMax, window.searchInflight);
+            return new Promise(r=>setTimeout(()=>{
+              window.searchInflight--;
+              r([{...window.item, source:args.sourceName, name:'并发·'+args.sourceName}]);
+            }, 300));
+          }};
+        }""")
+        self.nav("search")
+        self.p.fill("#kw", "并发")
+        self.p.press("#kw", "Enter")
+        self.p.wait_for_function(
+            "document.querySelectorAll('#result .card:not(.skeleton)').length===10", timeout=5000)
+        self.assertEqual(self.js("window.searchMax"), 10)
+        self.assertGreater(self.js("window.searchMax"), 6)
+        self.assertEqual(self.js("window.searchCalls.length"), 10)
+        self.assertEqual(len({c["sourceName"] for c in self.js("window.searchCalls")}), 10)
+        self.assertIn("并发·demo", self.p.inner_text("#result"))
+        # Known-unsupported sources are filtered out before fan-out.
+        self.js("""() => {
+          window.route.search_unsupported = () => ['s9'];
+          window.searchInflight=0; window.searchMax=0; window.searchCalls=[];
+        }""")
+        self.p.fill("#kw", "过滤")
+        self.p.press("#kw", "Enter")
+        self.p.wait_for_function(
+            "document.querySelectorAll('#result .card:not(.skeleton)').length===9 && document.querySelector('#result .page-title small')?.textContent.includes('9 部影片')",
+            timeout=5000)
+        self.assertEqual(self.js("window.searchMax"), 9)
+        self.assertNotIn("s9", [c["sourceName"] for c in self.js("window.searchCalls")])
+
+    def test_detail_shows_filtered_line_count(self):
+        self.js("window.route={detail:()=>({vod_pic:'',vod_name:item.name,vod_play_from:'A',vod_content:'简介'})}")
+        self.click(".card")
+        self.p.wait_for_selector("#play-btn")
+        self.assertIn("线路：1 条", self.p.inner_text("#detail"))
+
     def test_return_restores_search(self):
         self.nav("search")
         self.p.fill("#kw","BBB")
@@ -1461,26 +1506,50 @@ class Flows(unittest.TestCase):
         }""")
         self.click("#adapt-all")
         self.p.wait_for_function("document.querySelector('#adapt-all').textContent.includes('1/2')")
-        self.assertTrue(self.js("document.querySelector('#adapt-all').disabled"))
+        self.assertFalse(self.js("document.querySelector('#adapt-all').disabled"))
+        self.assertIn("点击停止", self.p.inner_text("#adapt-all"))
         self.js("window.releaseFit()")
         self.p.wait_for_function("document.querySelector('#toast').textContent.includes('适配完成')")
         self.assertEqual(self.js("window.fitCalls"), ["demo", "second"])
         toast = self.p.inner_text("#toast")
-        self.assertIn("更新 1", toast)
-        self.assertIn("已最佳 1", toast)
-        self.assertIn("不支持搜索 1", toast)
-        self.assertIn("失败 0", toast)
+        self.assertEqual(toast, "适配完成：更新 1 / 已最佳 1 / 失败 0（其中不支持搜索 1）")
         self.assertEqual(self.p.inner_text("#adapt-all"), "一键适配")
         self.assertEqual(self.js("STATE.sources[1].api"), "https://second.invalid/vod/at/json/")
-        # Failures are counted and leave the source untouched.
+        # Failures are counted separately and leave the source untouched.
         self.js("""()=>{ window.route.adapt_source=(args)=>{
-            if(args.sourceName==='second') throw new Error('全部候选失败');
+            if(args.sourceName==='second') throw new Error('所有候选接口都无法列出影片');
             return {name:'demo',url:'https://demo.invalid/vod/at/xml/',format:'xml',updated:false,
                 search_supported:true,message:'已是最佳接口（支持搜索）'};
         }; }""")
         self.click("#adapt-all")
         self.p.wait_for_function("document.querySelector('#toast').textContent.includes('失败 1')")
+        self.assertEqual(self.p.inner_text("#toast"),
+                         "适配完成：更新 0 / 已最佳 1 / 失败 1（其中不支持搜索 0）")
         self.assertEqual(self.js("STATE.sources[1].api"), "https://second.invalid/vod/at/json/")
+        # Row fit failure surfaces the reason from the backend error.
+        self.click('[data-fit="1"]')
+        self.p.wait_for_function("document.querySelector('#toast').textContent.includes('适配失败')")
+        self.assertIn("适配失败：所有候选接口都无法列出影片", self.p.inner_text("#toast"))
+        self.assertEqual(self.js("STATE.sources[1].api"), "https://second.invalid/vod/at/json/")
+        # Clicking while running stops after the current source finishes.
+        self.js("""()=>{ window.fitCalls=[];
+            window.route.adapt_source=(args)=>{
+                window.fitCalls.push(args.sourceName);
+                if(args.sourceName==='demo') return new Promise(r=>{ window.releaseStop=()=>r({
+                    name:'demo',url:'https://demo.invalid/vod/at/xml/',format:'xml',updated:false,
+                    search_supported:true,message:'已是最佳接口（支持搜索）'}); });
+                return {name:args.sourceName,url:'https://second.invalid/vod/at/json/',format:'json',
+                    updated:false,search_supported:true,message:'已是最佳接口'};
+            };
+        }""")
+        self.click("#adapt-all")
+        self.p.wait_for_function("document.querySelector('#adapt-all').textContent.includes('1/2')")
+        self.click("#adapt-all")
+        self.js("window.releaseStop()")
+        self.p.wait_for_function("document.querySelector('#toast').textContent.includes('已停止')")
+        self.assertIn("已停止（已处理 1/2）", self.p.inner_text("#toast"))
+        self.assertEqual(self.js("window.fitCalls"), ["demo"])
+        self.assertEqual(self.p.inner_text("#adapt-all"), "一键适配")
 
     # ---------- 宽度自适应 ----------
     def assert_no_hscroll(self, ctx):
