@@ -169,6 +169,138 @@ let catId = '';
 let catClasses = [];
 let catPage = 1;
 let catSeq = 0;
+let catMode = 'browse';   // 'browse' | 'search'
+let catKeyword = '';
+
+function catSourceName(name = catSrc) {
+  const s = STATE.sources.find(x => x.name === name);
+  if (!s) return name;
+  return s.display ? s.display() : (s.label || s.name);
+}
+
+function catKeywordPlaceholder() {
+  return `在「${catSourceName()}」中搜索片名…`;
+}
+
+function updateCatClear() {
+  const input = $('#cat-kw');
+  const clear = $('#cat-clear');
+  if (!clear) return;
+  clear.hidden = !((input && input.value.length > 0) || catMode === 'search' || !!catKeyword);
+}
+
+function resetCatSearchInput() {
+  catMode = 'browse';
+  catKeyword = '';
+  ++catSeq; // 使进行中的旧搜索/旧分类结果过期
+  const input = $('#cat-kw');
+  if (input) input.value = '';
+  updateCatClear();
+}
+
+async function exitCatSearch(reload = true) {
+  const wasSearch = catMode === 'search' || !!catKeyword;
+  resetCatSearchInput();
+  if (!wasSearch || !reload || currentView !== 'cat') return;
+  if (!catClasses.length) {
+    const body = $('#cat-body');
+    if (body) body.innerHTML = emptyHTML('这个源没有提供分类接口，直接用搜索找片');
+    return;
+  }
+  await loadPage();
+}
+
+function catSearchHeadHTML(kw, countText = '') {
+  return `<div class="cat-search-head">
+    <div class="cat-search-title">在「${esc(catSourceName())}」中搜索「${esc(kw)}」${countText ? `<span class="cat-search-count">${esc(countText)}</span>` : ''}</div>
+    <button id="cat-back" class="chip" type="button">← 返回分类</button>
+  </div>`;
+}
+
+function bindCatBack() {
+  const btn = $('#cat-back');
+  if (btn) btn.onclick = () => { void exitCatSearch(); };
+}
+
+async function showCatUnsupported() {
+  catMode = 'browse';
+  catKeyword = '';
+  const input = $('#cat-kw');
+  if (input) input.value = '';
+  updateCatClear();
+  if (!catClasses.length) {
+    const body = $('#cat-body');
+    if (body) body.innerHTML = '<div class="cat-notice">该源暂不支持搜索，可在上方分类中浏览</div>' +
+      emptyHTML('这个源没有提供分类接口，直接用搜索找片');
+    return;
+  }
+  await loadPage({ notice: '该源暂不支持搜索，可在上方分类中浏览' });
+}
+
+async function doCatSearch() {
+  const input = $('#cat-kw');
+  const kw = input ? input.value.trim() : '';
+  if (!kw) {
+    if (catMode === 'search') await exitCatSearch();
+    else { if (input) input.value = ''; updateCatClear(); }
+    return;
+  }
+  const body = $('#cat-body');
+  if (!body || !catSrc) return;
+  const seq = ++catSeq;
+  catMode = 'search';
+  catKeyword = kw;
+  updateCatClear();
+  const alive = () => seq === catSeq && currentView === 'cat' && $('#cat-body') === body && document.contains(body);
+  body.innerHTML = `${catSearchHeadHTML(kw, '正在搜索…')}<div class="grid">${skeletonCards(10)}</div>`;
+  bindCatBack();
+
+  let unsupported = [];
+  try { unsupported = await invoke('search_unsupported').catch(() => []); }
+  catch { unsupported = []; }
+  if (!alive()) return;
+  if (Array.isArray(unsupported) && unsupported.includes(catSrc)) {
+    await showCatUnsupported();
+    return;
+  }
+
+  let items;
+  try {
+    items = await invoke('search', { wd: kw, sourceName: catSrc });
+  } catch (e) {
+    if (!alive()) return;
+    const msg = errText(e);
+    if (/暂不支持搜索|不支持搜索|搜索功能已关闭|暂未开放搜索/.test(msg)) {
+      await showCatUnsupported();
+      return;
+    }
+    body.innerHTML = `${catSearchHeadHTML(kw)}<div class="empty cat-search-state">
+      <div class="ico">!</div>
+      <div class="cat-state-title">搜索失败</div>
+      <div class="cat-state-hint">${esc(msg)}</div>
+      <div class="cat-state-actions"><button id="cat-retry" class="chip" type="button">重新搜索</button></div>
+    </div>`;
+    bindCatBack();
+    const retry = $('#cat-retry');
+    if (retry) retry.onclick = () => doCatSearch();
+    return;
+  }
+  if (!alive()) return;
+  items = Array.isArray(items) ? items : [];
+  if (!items.length) {
+    body.innerHTML = `${catSearchHeadHTML(kw, '找到 0 部')}<div class="empty cat-search-state">
+      <div class="ico">🔍</div>
+      <div class="cat-state-title">没有找到「${esc(kw)}」</div>
+      <div class="cat-state-hint">在源「${esc(catSourceName())}」中没有匹配「${esc(kw)}」的影片，试试更短的关键词或片名的一部分。</div>
+    </div>`;
+    bindCatBack();
+    return;
+  }
+  body.innerHTML = `${catSearchHeadHTML(kw, `找到 ${items.length} 部`)}<div class="grid">${items.map(cardHTML).join('')}</div>`;
+  bindCatBack();
+  bindCards(body, openDetail);
+  hydrateCovers(body);
+}
 
 function renderCat() {
   const enabled = STATE.sources.filter(s => s.enabled);
@@ -179,14 +311,26 @@ function renderCat() {
     catId = '';
     catClasses = [];
   }
+  catMode = 'browse';
+  catKeyword = '';
   $('#view').innerHTML = `
-    <div class="page-title">分类浏览 <small id="cat-sub"></small></div>
-    <div class="cat-bar">
-      <span class="cat-label">源</span>
-      <select id="cat-src">${enabled.map(s =>
-        `<option value="${esc(s.name)}"${s.name === catSrc ? ' selected' : ''}>${esc(s.display ? s.display() : (s.label || s.name))}</option>`).join('')}</select>
-      <span class="cat-label" style="margin-left:14px">分类</span>
-      <div id="cat-list" class="cat-list"></div>
+    <div class="page-title">分类浏览</div>
+    <div class="cat-panel">
+      <div class="cat-row cat-row-source">
+        <span class="cat-label">源</span>
+        <select id="cat-src" aria-label="选择视频源">${enabled.map(s =>
+          `<option value="${esc(s.name)}"${s.name === catSrc ? ' selected' : ''}>${esc(s.display ? s.display() : (s.label || s.name))}</option>`).join('')}</select>
+        <small id="cat-sub" class="cat-sub"></small>
+      </div>
+      <div class="cat-row cat-search-row">
+        <input id="cat-kw" type="text" autocomplete="off" spellcheck="false" placeholder="${esc(catKeywordPlaceholder())}" aria-label="在当前源内搜索">
+        <button id="cat-search" class="cat-search-btn" type="button">搜索</button>
+        <button id="cat-clear" class="cat-clear-btn" type="button" hidden>清除</button>
+      </div>
+      <div class="cat-row cat-row-classes">
+        <span class="cat-label">分类</span>
+        <div id="cat-list" class="cat-list"></div>
+      </div>
     </div>
     <div id="cat-body"><div class="empty"><span class="spin"></span> 载入分类…</div></div>`;
 
@@ -194,8 +338,32 @@ function renderCat() {
     catSrc = $('#cat-src').value;
     catId = '';
     catClasses = [];
+    resetCatSearchInput();
+    const kw = $('#cat-kw');
+    if (kw) kw.placeholder = catKeywordPlaceholder();
+    updateCatClear();
     loadClasses();
   };
+  $('#cat-search').onclick = () => { void doCatSearch(); };
+  $('#cat-clear').onclick = () => {
+    if (catMode === 'search') { void exitCatSearch(); return; }
+    const input = $('#cat-kw');
+    if (input) { input.value = ''; input.focus(); }
+    updateCatClear();
+  };
+  $('#cat-kw').oninput = () => updateCatClear();
+  $('#cat-kw').onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      void doCatSearch();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (catMode === 'search') void exitCatSearch();
+      else { e.target.value = ''; updateCatClear(); }
+    }
+  };
+  updateCatClear();
   loadClasses();
 }
 
@@ -238,9 +406,10 @@ async function loadClasses() {
   $('#cat-list').innerHTML = visible.map(c =>
     `<button data-cid="${esc(c.type_id)}" class="${c.type_id === catId ? 'active' : ''}">${esc(c.type_name)}</button>`).join('');
   $$('#cat-list button').forEach(b => b.onclick = () => {
-    if (b.dataset.cid === catId) return;
+    if (b.dataset.cid === catId && catMode !== 'search') return;
     catId = b.dataset.cid;
     catPage = 1;
+    resetCatSearchInput();
     $$('#cat-list button').forEach(x => x.classList.toggle('active', x.dataset.cid === catId));
     loadPage();
   });
@@ -248,7 +417,7 @@ async function loadClasses() {
   loadPage();
 }
 
-async function loadPage() {
+async function loadPage(opts = {}) {
   const seq = ++catSeq;
   const body = $('#cat-body');
   if (!body) return;
@@ -265,10 +434,11 @@ async function loadPage() {
   const cls = catClasses.find(c => c.type_id === catId);
   const sub = $('#cat-sub');
   if (sub) sub.textContent = cls ? cls.type_name : '';
+  const notice = opts && opts.notice ? `<div class="cat-notice">${esc(opts.notice)}</div>` : '';
 
   if (r.error || !r.items.length) {
     const message = r.error ? '加载失败：' + r.error : (catPage > 1 ? '已经到最后一页了' : '这个分类下没有影片');
-    body.innerHTML = emptyHTML(message) + `<div class="pager">
+    body.innerHTML = notice + emptyHTML(message) + `<div class="pager">
       ${catPage > 1 ? '<button id="pg-prev" class="chip">← 上一页</button>' : ''}
       <button id="pg-retry" class="chip">重新加载</button></div>`;
     if ($('#pg-prev')) $('#pg-prev').onclick = () => { catPage--; loadPage(); };
@@ -279,7 +449,7 @@ async function loadPage() {
   const maxPage = r.pagecount || 0;
   const hasPrev = catPage > 1;
   const hasNext = maxPage ? catPage < maxPage : r.items.length > 0;
-  body.innerHTML = `
+  body.innerHTML = `${notice}
     <div class="page-title" style="margin:4px 0 14px">
       <small>${r.total ? `${r.total} 部 · ` : ''}第 ${catPage} 页${maxPage ? ` / ${maxPage}` : ''} · ${ms}ms</small>
     </div>

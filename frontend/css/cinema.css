@@ -196,3 +196,25 @@ html,body{height:100%;overflow:hidden}
   .episodes-wrap{max-height:22vh}
   .pl-row{gap:4px}
 }
+
+/* 分类页面板（午夜主题）与窄屏自适应 */
+.cat-panel{background:var(--panel);border-color:#ffffff12;border-radius:15px;padding:16px 18px}
+.cat-panel select{background:var(--bg);border-color:#2a3543}
+.cat-panel select:focus-visible{border-color:var(--accent)}
+#cat-kw{background:var(--bg);border-color:#2a3543}
+.cat-search-btn{background:#4aa8ff;color:#061729;box-shadow:0 5px 22px #56b0ff1c}
+.cat-clear-btn{background:var(--bg);border-color:#2a3543}
+.cat-notice{background:var(--bg)}
+@media(max-width:720px){
+ .cat-panel{padding:12px;gap:10px}
+ .cat-search-row{flex-wrap:wrap}
+ .cat-search-row #cat-kw{flex:1 1 100%;width:100%}
+ .cat-search-btn,.cat-clear-btn{flex:1 1 auto;min-width:0;height:42px}
+ .cat-sub{margin-left:0;flex-basis:100%;white-space:normal;text-align:left}
+ .cat-row-classes{flex-wrap:wrap}
+ .cat-label{margin-top:2px}
+ .cat-search-head{align-items:flex-start}
+ .cat-search-count{margin-left:0;display:block;margin-top:2px;white-space:normal}
+ .cat-search-state{padding:28px 10px}
+}
+

@@ -43,6 +43,9 @@ document.addEventListener('keydown', e => {
       card.click();
     } else if (e.key === 'Escape' && currentView === 'detail') {
       $('#detail-back')?.click();
+    } else if (e.key === 'Escape' && currentView === 'cat' && !e.target.closest('dialog')) {
+      if (catMode === 'search') { e.preventDefault(); void exitCatSearch(); }
+      else if ($('#cat-kw') && $('#cat-kw').value) { e.preventDefault(); $('#cat-kw').value = ''; updateCatClear(); }
     } else if (card && e.key.startsWith('Arrow')) {
       const cards = $$('.card[role=button]', card.parentElement);
       const columns = getComputedStyle(card.parentElement).gridTemplateColumns.split(' ').length;

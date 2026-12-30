@@ -443,3 +443,30 @@ main{flex:1;padding:24px;max-width:1600px;width:100%;margin:0 auto}
 .probe-report:empty{display:none}
 .source-editor input,.source-editor select{max-width:100%;min-width:0}
 .source-editor footer{flex-wrap:wrap}
+
+/* ---------- 分类页面板与当前源搜索 ---------- */
+.cat-panel{display:flex;flex-direction:column;gap:12px;margin-bottom:18px;padding:14px 16px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.cat-row{display:flex;align-items:center;gap:10px;min-width:0}
+.cat-row-source{flex-wrap:wrap}
+.cat-row-classes{align-items:flex-start}
+.cat-label{font-size:12px;color:var(--sub);flex-shrink:0}
+.cat-panel select{padding:8px 12px;border-radius:8px;background:var(--panel);border:1px solid var(--line);color:var(--txt);font-size:13px;min-width:130px;max-width:100%}
+.cat-sub{font-size:12px;color:var(--sub);margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cat-search-row{gap:8px;padding:2px 0}
+#cat-kw{flex:1 1 220px;min-width:0;height:44px;padding:10px 14px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font-size:14px;outline:none}
+#cat-kw:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(74,168,255,.16)}
+.cat-search-btn{height:44px;padding:0 22px;border:0;border-radius:10px;background:var(--accent);color:#07121d;font-weight:700;font-size:14px;flex-shrink:0}
+.cat-search-btn:hover{filter:brightness(1.08)}
+.cat-clear-btn{height:44px;padding:0 16px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--sub);font-size:13px;flex-shrink:0}
+.cat-clear-btn:hover{border-color:var(--accent);color:var(--txt)}
+#cat-clear[hidden]{display:none!important}
+.cat-search-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:4px 0 14px}
+.cat-search-title{font-size:14px;color:var(--txt);min-width:0;overflow-wrap:anywhere;line-height:1.6}
+.cat-search-count{font-size:12px;color:var(--sub);margin-left:10px;white-space:nowrap}
+.cat-search-head .chip{flex-shrink:0}
+.cat-search-state{padding:44px 16px}
+.cat-state-title{font-size:16px;color:var(--txt);margin-bottom:8px}
+.cat-state-hint{font-size:13px;color:var(--sub);line-height:1.7;overflow-wrap:anywhere}
+.cat-state-actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:14px}
+.cat-notice{margin-bottom:12px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--sub);font-size:13px;line-height:1.6}
+
