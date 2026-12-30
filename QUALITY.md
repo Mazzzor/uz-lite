@@ -675,3 +675,8 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 - 工程拆分：前端整理为 `css/`、`js/`、`assets/`，`app.js` 按职责拆为 core/home/catalog/detail/player/history/settings/update/main，播放器生命周期集中在 `player.js`；新增本地发版检查与长时播放采样脚本。
 - 验证：Rust 126 库测试 + 1 主程序测试；`tests/ux_flow.py` 102 项；`tests/desktop_smoke.py`、`preload_smoke.py`、`seg_e2e.py`、`hg_flow.py`、`instance_guard.py` 通过；`verify.ps1` 全链路通过。
 
+
+## 1.8.26（2026-12-31）｜Win11 贴顶贴边无空隙
+
+- 无边框窗口关闭透明阴影边距（`shadow: false`），窗口内容区域与窗口外框一致；拖到屏幕顶部/边缘时自然贴合，不再出现顶部 1px 空隙与四周 8px 透明留白。
+- 现有功能与交互不变。
