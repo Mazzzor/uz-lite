@@ -187,6 +187,7 @@ def main():
         env.pop(k, None)
     env['NO_PROXY'] = '127.0.0.1,localhost,::1'
     env['LOCALAPPDATA'] = str(profile)
+    env['WEBVIEW2_USER_DATA_FOLDER'] = str(profile / 'webview')
 
     app = launch_quiet([str(EXE)], env=env)
     ok = 0
