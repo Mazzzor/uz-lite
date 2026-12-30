@@ -54,7 +54,7 @@ def make_hls(tmp):
         '-f', 'hls', '-hls_time', '1', '-hls_list_size', '0',
         '-hls_segment_filename', str(out / 'seg%d.ts'),
         str(out / 'index.m3u8'),
-    ], check=True)
+    ], check=True, creationflags=subprocess.CREATE_NO_WINDOW)
     segs = sorted(out.glob('seg*.ts'), key=lambda p: int(re.search(r'\d+', p.stem).group()))
     return out, segs
 

@@ -1,6 +1,9 @@
 """Offline interaction tests: real application UI; synthetic Tauri responses and media clock."""
+import json
+import re
 import unittest
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -35,6 +38,12 @@ case "add_history":state.history=[args.r,...state.history.filter(r=>r.source!==a
 case "set_settings":state.settings=args.s;return;
 case "set_auto_next":state.settings.auto_next=args.enabled;return;
 case "import_tvbox":state.sources.push({name:'second',api:'https://demo.invalid',enabled:true});return {added:1,skipped:0};
+case "probe_source_urls":return {base:args.api,best:null,candidates:[],message:'所有候选接口都无法列出影片'};
+case "adapt_source":{const s=state.sources.find(x=>x.name===args.sourceName)||{};return {name:args.sourceName,url:s.api||'',format:s.format||'auto',updated:false,search_supported:false,message:'已是最佳接口'};}
+case "storage_status":return {error:null,has_backup:false,backup_mtime_ms:null,data_dir:"C:/mock/UZLite"};
+case "restore_backup":return;
+case "export_library":return JSON.stringify({format:"uzlite-library",version:1,exported_at:1,state:structuredClone(state)});
+case "import_library":return {sources:state.sources.length,parses:state.parses.length,favorites:state.favorites.length,history:state.history.length};
 case "set_sources":if(window.rejectSave)throw Error('磁盘不可写');state.sources=structuredClone(args.sources);return;
 case "storage_error":case "set_volume":case "imgcache_clear":case "reorder_sources":case "set_parses":
 case "update_progress":case "update_apply":return;
@@ -57,18 +66,26 @@ m.pause=function(){};
 
 
 def local_only(route):
-    name = route.request.url.rsplit("/", 1)[-1]
-    if route.request.url.startswith("https://mock.invalid/") and (ROOT / name).is_file() and name not in (".",".."):
-        route.fulfill(path=ROOT / name)
-    else:
-        route.abort()
+    parts = urlsplit(route.request.url)
+    if parts.scheme == "https" and parts.netloc == "mock.invalid":
+        rel = unquote(parts.path).lstrip("/")
+        target = (ROOT / rel).resolve()
+        try:
+            target.relative_to(ROOT.resolve())
+        except ValueError:
+            route.abort()
+            return
+        if rel and target.is_file():
+            route.fulfill(path=target)
+            return
+    route.abort()
 
 
 class Flows(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pw = sync_playwright().start()
-        cls.browser = cls.pw.chromium.launch(channel="msedge", chromium_sandbox=True)
+        cls.browser = cls.pw.chromium.launch(channel="msedge", headless=True, chromium_sandbox=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -1092,7 +1109,7 @@ class Flows(unittest.TestCase):
             self.p.wait_for_selector("dialog[open]")
             self.click("#source-cancel")
             self.assertTrue(self.js("document.body.scrollWidth<=innerWidth"))
-            self.assertEqual(self.p.locator(".settings-index button").count(),8)
+            self.assertEqual(self.p.locator(".settings-index button").count(),9)
             self.click("#src-count")
             self.p.wait_for_selector("#add-src")
             self.assertTrue(self.js("$('#add-src').getBoundingClientRect().top>=$('#topbar').getBoundingClientRect().bottom"))
@@ -1274,6 +1291,317 @@ class Flows(unittest.TestCase):
         self.click(".card")
         self.p.wait_for_function("document.querySelector('#detail').innerText.includes('无法打开这部影片')")
         self.assertIn("网络错误", self.p.inner_text("#detail"))
+
+    # ---------- 数据与备份 ----------
+    def test_export_library_downloads_and_copies(self):
+        self.nav("settings")
+        self.p.wait_for_selector("#exp-lib")
+        self.assertEqual(self.p.inner_text("#data-dir"), "C:/mock/UZLite")
+        self.js("""() => {
+            window.downloads=[]; window.copied='';
+            URL.createObjectURL = () => 'blob:mock';
+            URL.revokeObjectURL = () => {};
+            HTMLAnchorElement.prototype.click = function(){ downloads.push(this.download); };
+            Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async t=>{ window.copied=t; }}});
+        }""")
+        self.click("#exp-lib")
+        self.p.wait_for_function("window.downloads.length===1")
+        name = self.js("downloads[0]")
+        self.assertRegex(name, r"^uzlite-backup-\d{8}-\d{6}\.json$")
+        exported = json.loads(self.js("window.copied"))
+        self.assertEqual(exported["format"], "uzlite-library")
+        self.assertEqual(exported["version"], 1)
+        self.assertEqual(exported["state"]["sources"][0]["name"], "demo")
+        self.assertIn("已导出个人数据", self.p.inner_text("#toast"))
+
+    def test_import_library_file_success_refreshes_ui(self):
+        self.nav("settings")
+        self.p.wait_for_selector("#imp-lib")
+        self.js("""() => {
+            window.importText='';
+            window.route={import_library:(args)=>{
+                window.importText=args.text;
+                if(!args.text.includes('good')) throw new Error('备份中的字体缩放应在 0.8 到 1.5 之间');
+                state.parses=[{name:'导入接口',template:'https://parse.invalid/?url={url}',enabled:false,weight:0}];
+                return {sources:1,parses:1,favorites:0,history:0};
+            }};
+        }""")
+        with self.p.expect_file_chooser() as fc:
+            self.click("#imp-lib")
+        fc.value.set_files({"name":"backup.json","mimeType":"application/json",
+                            "buffer":b'{"format":"uzlite-library","version":1,"good":true}'})
+        self.p.wait_for_function("document.querySelector('#toast').textContent.includes('已导入个人数据')")
+        self.assertIn("good", self.js("window.importText"))
+        self.assertEqual(self.js("STATE.parses.length"), 1)
+        self.p.wait_for_function("document.querySelector('#parses').innerText.includes('导入接口')")
+        self.assertIn("1 个源", self.p.inner_text("#toast"))
+
+    def test_import_library_failure_keeps_data_and_shows_reason(self):
+        self.nav("settings")
+        self.p.wait_for_selector("#imp-lib")
+        self.js("""() => {
+            window.route={import_library:()=>{ throw new Error('不是有效的 UZ Lite 个人数据备份'); }};
+        }""")
+        with self.p.expect_file_chooser() as fc:
+            self.click("#imp-lib")
+        fc.value.set_files({"name":"bad.json","mimeType":"application/json","buffer":b'{"bad":1}'})
+        self.p.wait_for_function("document.querySelector('#toast').textContent.includes('导入失败')")
+        self.assertIn("不是有效的 UZ Lite 个人数据备份", self.p.inner_text("#toast"))
+        self.assertEqual(self.js("STATE.parses.length"), 0)
+        self.assertEqual(self.js("STATE.sources.length"), 1)
+
+    def test_import_library_falls_back_to_paste(self):
+        self.nav("settings")
+        self.p.wait_for_selector("#imp-lib")
+        self.js("""() => {
+            window.importText='';
+            window.route={import_library:(args)=>{
+                window.importText=args.text;
+                state.sources=[...state.sources,{name:'pasted',api:'https://p.invalid',enabled:true}];
+                return {sources:2,parses:0,favorites:0,history:0};
+            }};
+            window.prompt=()=>'{"format":"uzlite-library","version":1,"paste":true}';
+            HTMLInputElement.prototype.click=function(){ throw new Error('file dialog unavailable'); };
+        }""")
+        self.click("#imp-lib")
+        self.p.wait_for_function("document.querySelector('#toast').textContent.includes('已导入个人数据')")
+        self.assertIn("paste", self.js("window.importText"))
+        self.assertTrue(self.js("STATE.sources.some(s=>s.name==='pasted')"))
+
+    def test_corrupt_banner_restores_from_backup_and_reloads(self):
+        self.p.add_init_script("""window.route={
+            storage_status: ()=> sessionStorage.getItem('uz-restored')
+                ? {error:null,has_backup:false,backup_mtime_ms:null,data_dir:'C:/mock/UZLite'}
+                : {error:'配置文件无法解析，已禁止覆盖。请先备份并修复 state.json',
+                   has_backup:true,backup_mtime_ms:1700000000000,data_dir:'C:/mock/UZLite'},
+            restore_backup: ()=>{ sessionStorage.setItem('uz-restored','1'); return; }
+        }""")
+        self.p.reload()
+        self.p.wait_for_selector(".storage-warning")
+        self.assertIn("配置文件无法解析", self.p.inner_text(".storage-warning"))
+        self.assertIn("备份", self.p.inner_text(".storage-warning"))
+        self.click("#restore-backup")
+        self.p.wait_for_function("sessionStorage.getItem('uz-restored')==='1'")
+        self.p.wait_for_function("!document.querySelector('.storage-warning')")
+
+    def test_corrupt_banner_without_backup_has_no_restore_button(self):
+        self.p.add_init_script("""window.route={storage_status:()=>({
+            error:'读取失败，已禁止覆盖：模拟错误',has_backup:false,backup_mtime_ms:null,data_dir:'C:/mock/UZLite'})}""")
+        self.p.reload()
+        self.p.wait_for_selector(".storage-warning")
+        self.assertIn("读取失败，已禁止覆盖：模拟错误", self.p.inner_text(".storage-warning"))
+        self.assertEqual(self.p.locator("#restore-backup").count(), 0)
+
+    # ---------- 源接口智能适配 ----------
+    def test_source_editor_smart_adapt_fills_best(self):
+        self.nav("settings")
+        self.p.wait_for_selector("#add-src")
+        self.js("""window.route={probe_source_urls:(args)=>{
+            window.probeArgs=args;
+            return {base:'https://demo.invalid/vod',
+                best:{url:'https://demo.invalid/vod/from/testm3u8/at/xml/',format:'xml',ok:true,
+                    categories:5,videos:20,search_supported:true,search_note:'关键词命中',ms:120,error:''},
+                candidates:[],message:'已找到支持搜索的最佳接口'};
+        }}""")
+        self.click("#add-src")
+        self.p.wait_for_selector("dialog[open]")
+        self.p.fill("dialog [name=api]", "https://demo.invalid/vod")
+        self.p.select_option("dialog [name=format]", "auto")
+        self.click("#probe-source")
+        self.p.wait_for_function("document.querySelector('#probe-report').textContent.includes('已填入最佳接口')")
+        self.assertEqual(self.js("window.probeArgs"), {"api": "https://demo.invalid/vod", "format": "auto"})
+        self.assertEqual(self.p.input_value("dialog [name=api]"),
+                         "https://demo.invalid/vod/from/testm3u8/at/xml/")
+        self.assertEqual(self.p.input_value("dialog [name=format]"), "xml")
+        report = self.p.inner_text("#probe-report")
+        self.assertIn("XML", report)
+        self.assertIn("支持搜索", report)
+        self.assertIn("120ms", report)
+        # No search-capable candidate: still fills the best listable one with a warning.
+        self.js("""window.route.probe_source_urls=()=>({
+            base:'https://demo.invalid/vod',
+            best:{url:'https://demo.invalid/vod/at/json/',format:'json',ok:true,
+                categories:3,videos:10,search_supported:false,search_note:'忽略 wd（返回全量）',ms:80,error:''},
+            candidates:[],message:'该源不支持搜索，已选最佳列片接口'})""")
+        self.click("#probe-source")
+        self.p.wait_for_function("document.querySelector('#probe-report').textContent.includes('该源不支持搜索')")
+        self.assertEqual(self.p.input_value("dialog [name=api]"), "https://demo.invalid/vod/at/json/")
+        self.assertEqual(self.p.input_value("dialog [name=format]"), "json")
+
+    def test_source_row_fit_updates_and_adapt_all_summarizes(self):
+        self.js("""state.sources.push({name:'second',api:'https://second.invalid/vod',enabled:true,format:'auto'});
+            STATE.sources.push({...state.sources[1]})""")
+        self.nav("settings")
+        self.p.wait_for_function("document.querySelectorAll('#srcs .src-item').length===2")
+        self.js("""window.route={adapt_source:(args)=>{
+            window.fitCalls=(window.fitCalls||[]).concat(args.sourceName);
+            if(args.sourceName==='demo') return {name:'demo',url:'https://demo.invalid/vod/at/xml/',
+                format:'xml',updated:true,search_supported:true,message:'已更新为支持搜索的最佳接口'};
+            return {name:'second',url:'https://second.invalid/vod',format:'auto',updated:false,
+                search_supported:false,message:'已是最佳列片接口（该源不支持搜索）'};
+        }}""")
+        self.click('[data-fit="0"]')
+        self.p.wait_for_function("STATE.sources[0].api==='https://demo.invalid/vod/at/xml/'")
+        self.assertEqual(self.js("STATE.sources[0].format"), "xml")
+        self.assertIn("https://demo.invalid/vod/at/xml/", self.p.inner_text("#srcs"))
+        self.assertIn("已更新为支持搜索的最佳接口", self.p.inner_text("#toast"))
+        # One-click adapt: serial, shows progress, summarizes, updates rows.
+        self.js("""()=>{ window.fitCalls=[];
+            window.route.adapt_source=(args)=>{
+                window.fitCalls.push(args.sourceName);
+                if(args.sourceName==='demo') return new Promise(r=>{ window.releaseFit=()=>r({
+                    name:'demo',url:'https://demo.invalid/vod/at/xml/',format:'xml',updated:true,
+                    search_supported:true,message:'已更新为支持搜索的最佳接口'}); });
+                return {name:'second',url:'https://second.invalid/vod/at/json/',format:'json',updated:false,
+                    search_supported:false,message:'已是最佳列片接口（该源不支持搜索）'};
+            };
+        }""")
+        self.click("#adapt-all")
+        self.p.wait_for_function("document.querySelector('#adapt-all').textContent.includes('1/2')")
+        self.assertTrue(self.js("document.querySelector('#adapt-all').disabled"))
+        self.js("window.releaseFit()")
+        self.p.wait_for_function("document.querySelector('#toast').textContent.includes('适配完成')")
+        self.assertEqual(self.js("window.fitCalls"), ["demo", "second"])
+        toast = self.p.inner_text("#toast")
+        self.assertIn("更新 1", toast)
+        self.assertIn("已最佳 1", toast)
+        self.assertIn("不支持搜索 1", toast)
+        self.assertIn("失败 0", toast)
+        self.assertEqual(self.p.inner_text("#adapt-all"), "一键适配")
+        self.assertEqual(self.js("STATE.sources[1].api"), "https://second.invalid/vod/at/json/")
+        # Failures are counted and leave the source untouched.
+        self.js("""()=>{ window.route.adapt_source=(args)=>{
+            if(args.sourceName==='second') throw new Error('全部候选失败');
+            return {name:'demo',url:'https://demo.invalid/vod/at/xml/',format:'xml',updated:false,
+                search_supported:true,message:'已是最佳接口（支持搜索）'};
+        }; }""")
+        self.click("#adapt-all")
+        self.p.wait_for_function("document.querySelector('#toast').textContent.includes('失败 1')")
+        self.assertEqual(self.js("STATE.sources[1].api"), "https://second.invalid/vod/at/json/")
+
+    # ---------- 宽度自适应 ----------
+    def assert_no_hscroll(self, ctx):
+        vw = self.js("window.innerWidth")
+        self.assertLessEqual(self.js("document.documentElement.scrollWidth"), vw + 1,
+                             f"{ctx}: document horizontal overflow")
+        self.assertTrue(self.js("""()=>{const a=document.querySelector('#content-scroll');
+            return !a || a.scrollWidth <= a.clientWidth + 1}"""), f"{ctx}: content horizontal overflow")
+
+    def assert_button_ok(self, selector, ctx):
+        loc = self.p.locator(selector).first
+        loc.scroll_into_view_if_needed()
+        box = loc.bounding_box()
+        self.assertIsNotNone(box, f"{ctx}: {selector} missing")
+        vw, vh = self.js("[window.innerWidth, window.innerHeight]")
+        self.assertGreaterEqual(box["x"], -1, f"{ctx}: {selector} off left")
+        self.assertGreaterEqual(box["y"], -1, f"{ctx}: {selector} off top")
+        self.assertLessEqual(box["x"] + box["width"], vw + 1, f"{ctx}: {selector} off right")
+        self.assertLessEqual(box["y"] + box["height"], vh + 1, f"{ctx}: {selector} off bottom")
+        hit = self.js("""([x,y,sel])=>{const el=document.elementFromPoint(x,y);
+            const t=document.querySelector(sel);
+            return !!el && !!t && (el===t || t.contains(el));}""",
+            [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, selector])
+        self.assertTrue(hit, f"{ctx}: {selector} not clickable at center")
+        return box
+
+    def assert_no_overlap(self, selectors, ctx):
+        boxes = []
+        for sel in selectors:
+            loc = self.p.locator(sel).first
+            if not loc.count():
+                continue
+            box = loc.bounding_box()
+            self.assertIsNotNone(box, f"{ctx}: {sel} missing")
+            for other, b in boxes:
+                overlap = not (box["x"] + box["width"] <= b["x"] + 1
+                               or b["x"] + b["width"] <= box["x"] + 1
+                               or box["y"] + box["height"] <= b["y"] + 1
+                               or b["y"] + b["height"] <= box["y"] + 1)
+                self.assertFalse(overlap, f"{ctx}: {sel} overlaps {other}")
+            boxes.append((sel, box))
+
+    def test_responsive_layout_matrix(self):
+        p = self.p
+        self.js("""STATE.history=[{...item,key:'demo|42|第5集',progress:.55,ts:1,line:''}];
+            STATE.favorites=[{...item,key:'demo|42',progress:0,ts:1,line:''}]""")
+        navs = ["home", "cat", "search", "history", "fav", "settings"]
+        for w, h in [(480, 320), (640, 480), (900, 600), (1280, 800)]:
+            ctx = f"{w}x{h}"
+            p.set_viewport_size({"width": w, "height": h})
+            # Top navigation wraps/shrinks without overlapping or leaving the viewport.
+            self.assert_no_hscroll(f"{ctx} topbar")
+            for t in navs:
+                self.assert_button_ok(f'nav [data-nav="{t}"]', f"{ctx} nav {t}")
+            self.assert_no_overlap([f'nav [data-nav="{t}"]' for t in navs], f"{ctx} nav")
+            # Catalog, category, search, history, favorites.
+            self.nav("home")
+            p.wait_for_selector("#grid .card:not(.skeleton)")
+            self.assert_no_hscroll(f"{ctx} home")
+            box = p.locator("#grid .card").first.bounding_box()
+            self.assertIsNotNone(box, f"{ctx}: home card missing")
+            self.assertGreaterEqual(box["x"], -1, f"{ctx}: home card off left")
+            self.assertLessEqual(box["x"] + box["width"], w + 1, f"{ctx}: home card off right")
+            self.nav("cat")
+            p.wait_for_selector("#cat-body .card:not(.skeleton)")
+            self.assert_no_hscroll(f"{ctx} cat")
+            self.nav("search")
+            p.fill("#kw", "片")
+            p.press("#kw", "Enter")
+            p.wait_for_selector("#result .card:not(.skeleton)")
+            self.assert_no_hscroll(f"{ctx} search")
+            self.assert_button_ok("#do-search", f"{ctx} search button")
+            self.nav("history")
+            p.wait_for_selector("#recs .list-row")
+            self.assert_no_hscroll(f"{ctx} history")
+            self.assert_button_ok("#recs .del", f"{ctx} history delete")
+            self.nav("fav")
+            p.wait_for_selector("#view .card:not(.skeleton)")
+            self.assert_no_hscroll(f"{ctx} fav")
+            # Settings: data/backup buttons, source row controls, save.
+            self.nav("settings")
+            p.wait_for_selector("#exp-lib")
+            p.wait_for_function("document.querySelector('#data-dir').textContent!=='读取中…'")
+            self.assert_no_hscroll(f"{ctx} settings")
+            self.assert_button_ok("#exp-lib", f"{ctx} exp-lib")
+            self.assert_button_ok("#imp-lib", f"{ctx} imp-lib")
+            self.assert_button_ok("#adapt-all", f"{ctx} adapt-all")
+            self.assert_button_ok("#add-src", f"{ctx} add-src")
+            self.assert_button_ok("#save", f"{ctx} save")
+            self.assert_no_overlap(["#exp-lib", "#imp-lib"], f"{ctx} backup buttons")
+            self.assert_no_overlap(["#adapt-all", "#add-src"], f"{ctx} source header buttons")
+            self.assertTrue(self.js("""()=>{const el=document.querySelector('#data-dir');
+                return el.scrollWidth <= el.clientWidth + 1}"""), f"{ctx}: data dir overflows")
+            # Source editor dialog.
+            self.click("#add-src")
+            p.wait_for_selector("dialog[open]")
+            self.assert_no_hscroll(f"{ctx} editor")
+            self.assertTrue(self.js("""()=>{const d=document.querySelector('dialog.source-editor');
+                return d.scrollWidth <= d.clientWidth + 1}"""), f"{ctx}: editor horizontal overflow")
+            for sel in ["#probe-source", "#source-cancel", "dialog [type=submit]"]:
+                self.assert_button_ok(sel, f"{ctx} editor {sel}")
+            self.assert_no_overlap(["#source-cancel", "dialog [type=submit]"], f"{ctx} editor footer")
+            self.click("#source-cancel")
+            p.wait_for_selector("dialog", state="detached")
+            # Detail page and player.
+            self.nav("home")
+            p.wait_for_selector("#grid .card:not(.skeleton)")
+            self.click(".card")
+            p.wait_for_selector("#play-btn")
+            self.assert_no_hscroll(f"{ctx} detail")
+            for sel in ["#detail-back", "#play-btn", "#fav-btn"]:
+                self.assert_button_ok(sel, f"{ctx} detail {sel}")
+            self.click("#play-btn")
+            p.wait_for_selector("#player:not(.hidden)")
+            p.wait_for_selector("#p-back")
+            self.js("plShowCtrl(true)")
+            self.assert_no_hscroll(f"{ctx} player")
+            for sel in ["#p-back", "#p-fav", "#p-copy", "#p-reload", "#pl-play",
+                        "#pl-mute", "#pl-speed-btn", "#pl-webfs", "#pl-fs"]:
+                self.assert_button_ok(sel, f"{ctx} player {sel}")
+            self.assert_no_overlap(["#p-fav", "#p-copy", "#p-reload"], f"{ctx} player bar")
+            self.assert_no_overlap(["#pl-play", "#pl-mute", "#pl-speed-btn"], f"{ctx} player controls")
+            self.click("#p-back")
+            p.wait_for_selector("#player.hidden", state="attached")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

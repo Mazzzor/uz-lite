@@ -657,3 +657,21 @@ bench_server）、`UX_OPTIMIZE.md`（xg_test_server）、
 
 - 无源时显示内嵌矢量插画，不访问外部图片。首页可直接打开添加表单、管理源；顶栏状态可跳转到视频源管理。保留原有页面与快捷键。
 - 90 项 Chrome 交互测试通过，包括 900×600、1280×800 首屏尺寸、快捷添加、设置目录及顶栏跳转检查。通过真机桌面程序的 JSON/XML 交替播放，以及 HG 本地两集解码测试；使用独立临时配置和合成样片。
+
+## 1.8.24 后续（未发版）｜个人片库可靠性
+
+- 单实例保护：Windows 命名互斥体按数据目录派生（`Local\UZLite-<fnv1a64>`，路径大小写/分隔符归一）；第二实例聚焦已有窗口或提示后以退出码 0 退出，`UZLITE_TEST_QUIET=1` 时静默退出；锁在 `store::init()` 之前获取。
+- state 版本化：`AppState.version`（缺省 0）+ `STATE_VERSION = 1`；`load_state_bytes` / `migrate` 纯函数完成旧版历史压缩与升级；更高版本拒绝覆盖并给出明确错误。
+- 自动备份与恢复：每次保存前把上一份可解析 `state.json` 原子写入 `state.json.bak`；新增 `storage_status` / `restore_backup`，恢复前保留 `state.json.corrupt-<毫秒>`，恢复后清除只读错误并刷新过滤与缓存。
+- 个人片库导出/还原：`export_library` / `import_library`（format/version/结构/源标识/设置范围/进度范围校验，history 压缩到 200，写盘后才替换内存）；设置页新增「数据与备份」分组；损坏横幅在有可用备份时提供「从备份恢复」按钮。
+- 验证：`cargo test --offline --locked` 116 库测试 + 1 主程序测试通过；`tests/ux_flow.py` 99 项通过；`tests/desktop_smoke.py` 全部通过（含无备份损坏、备份恢复、导出导入落盘）；`tests/instance_guard.py` 通过；`powershell -File verify.ps1` 全链路通过（本机无 pwsh，使用 Windows PowerShell 5.1）。
+
+## 1.8.25（2026-12-30）｜片库可靠性、m3u8 片源、源接口自适配与响应式布局
+
+- 个人片库：单实例保护；`state.version` 版本化迁移（更高版本拒绝覆盖）；每次保存保留 `state.json.bak`，损坏时不覆盖原文件并可一键恢复（保留 `state.json.corrupt-*`）；个人片库导出/导入与设置页「数据与备份」。
+- 播放线路只保留 HTTP(S) 且路径以 `.m3u8` 结尾的剧集；非 m3u8 线路自动排除，整源无 m3u8 时明确提示。
+- 视频源接口自适配：按基础地址生成 `?ac=list`、`/at/xml(/)`、`/at/json(/)`、`/from/<线路>/at/xml(/)` 等候选，逐个验证列片与真实搜索（排除忽略 wd 返回全量），选支持搜索的最佳接口写回 URL 与格式；编辑源有「智能适配」，源列表有「配」与「一键适配」；同基础路径的后缀/格式更新不触发收藏/历史关联保护。
+- 响应式布局：窗口最小尺寸降到 480×320，顶栏、设置、弹窗、播放器控制条、按钮组与卡片网格在窄窗口自动换行收缩。
+- 工程拆分：前端整理为 `css/`、`js/`、`assets/`，`app.js` 按职责拆为 core/home/catalog/detail/player/history/settings/update/main，播放器生命周期集中在 `player.js`；新增本地发版检查与长时播放采样脚本。
+- 验证：Rust 126 库测试 + 1 主程序测试；`tests/ux_flow.py` 102 项；`tests/desktop_smoke.py`、`preload_smoke.py`、`seg_e2e.py`、`hg_flow.py`、`instance_guard.py` 通过；`verify.ps1` 全链路通过。
+

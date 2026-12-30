@@ -7,6 +7,7 @@
 用法： python tools/shoot.py
 """
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -133,12 +134,21 @@ def main():
         browser = pw.chromium.launch(channel="msedge")
         ctx = browser.new_context(viewport={"width": 1280, "height": 800}, device_scale_factor=2, locale="zh-CN")
 
+        front_root = FRONT.resolve()
         def route(r):
-            name = r.request.url.rsplit("/", 1)[-1].split("?")[0]
-            if r.request.url.startswith("https://app.invalid/") and name and (FRONT / name).is_file():
-                r.fulfill(path=FRONT / name)
-            else:
-                r.abort()
+            parts = urlsplit(r.request.url)
+            if parts.scheme == "https" and parts.netloc == "app.invalid":
+                rel = unquote(parts.path).lstrip("/")
+                target = (FRONT / rel).resolve()
+                try:
+                    target.relative_to(front_root)
+                except ValueError:
+                    r.abort()
+                    return
+                if rel and target.is_file():
+                    r.fulfill(path=target)
+                    return
+            r.abort()
 
         page = ctx.new_page()
         page.route("**/*", route)

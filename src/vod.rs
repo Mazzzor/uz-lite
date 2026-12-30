@@ -113,7 +113,7 @@ fn build_url(src: &Source, pairs: &[(&str, &str)]) -> Result<url::Url, String> {
     Ok(url)
 }
 
-const NO_SEARCH: &str = "暂不支持搜索";
+pub(crate) const NO_SEARCH: &str = "暂不支持搜索";
 
 struct ResponseBody {
     format: SourceFormat,
@@ -1084,6 +1084,90 @@ pub async fn classes(src: &Source) -> Vec<VodClass> {
     try_classes(src).await.unwrap_or_default()
 }
 
+/// Source-adaptation list probe: returns detected format, category count, video
+/// count and the first page of cards (used to pick search keywords and detail ids).
+pub(crate) struct ProbeList {
+    pub format: SourceFormat,
+    pub categories: usize,
+    pub videos: usize,
+    pub items: Vec<VodView>,
+}
+
+pub(crate) async fn probe_list(src: &Source) -> Result<ProbeList, String> {
+    let body = fetch_source(src, &[("ac", "list"), ("pg", "1")]).await?;
+    let categories = parse_categories(&body)?.len();
+    let items = parse_cards(&src.name, &body, 30)?.items;
+    let videos = items.len();
+    if categories == 0 && videos == 0 {
+        return Err(format!("{} 未返回分类或影片", body.format.label()));
+    }
+    Ok(ProbeList {
+        format: body.format,
+        categories,
+        videos,
+        items,
+    })
+}
+
+/// Search probe used by source adaptation: same request shape as normal search.
+pub(crate) async fn probe_search(src: &Source, wd: &str) -> Result<Vec<VodView>, String> {
+    let body = fetch_source(src, &[("ac", "videolist"), ("wd", wd)]).await?;
+    if body.format == SourceFormat::Json {
+        #[derive(serde::Deserialize)]
+        struct Status {
+            #[serde(default)]
+            msg: serde_json::Value,
+            #[serde(default)]
+            message: serde_json::Value,
+        }
+        if let Ok(status) = serde_json::from_slice::<Status>(&body.bytes) {
+            for msg in [&status.msg, &status.message]
+                .into_iter()
+                .filter_map(|s| s.as_str())
+            {
+                if matches!(
+                    msg.trim(),
+                    "暂不支持搜索" | "不支持搜索" | "搜索功能已关闭" | "暂未开放搜索"
+                ) {
+                    return Err(NO_SEARCH.into());
+                }
+            }
+        }
+    }
+    Ok(parse_cards(&src.name, &body, 30)?.items)
+}
+
+/// Raw detail lookup for adaptation (no line filtering, no cache pollution).
+pub(crate) async fn probe_detail_vod(src: &Source, id: &str) -> Result<Vod, String> {
+    let xml = src.format == SourceFormat::Xml
+        || (src.format == SourceFormat::Auto
+            && SourceFormat::hint(&src.api) == SourceFormat::Xml);
+    let actions = if xml {
+        ["videolist", "detail"]
+    } else {
+        ["detail", "videolist"]
+    };
+    let mut errors: Vec<String> = Vec::new();
+    for ac in actions {
+        match fetch_source(src, &[("ac", ac), ("ids", id)]).await {
+            Ok(body) => match parse_detail(&body) {
+                Ok(items) => {
+                    if let Some(v) = pick_detail(items, id) {
+                        return Ok(v);
+                    }
+                    errors.push("源没有返回这部影片的详情".into());
+                }
+                Err(e) => errors.push(e),
+            },
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(errors
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "源没有返回这部影片的详情".into()))
+}
+
 // A usable source may have videos but no categories. Never count an HTML error
 // page, an arbitrary JSON object or an empty response as a working source.
 pub async fn probe(src: &Source) -> Result<(SourceFormat, usize, usize), String> {
@@ -1127,10 +1211,12 @@ pub async fn lines_checked(src: &Source, id: &str) -> Result<Vec<PlayLine>, Stri
     fetch_detail(src, id, true).await.map(|(_, lines)| lines)
 }
 
+const NO_M3U8: &str = "该源没有 m3u8 片源";
+
 async fn fetch_detail(src: &Source, id: &str, require_lines: bool) -> Result<(Vod, Vec<PlayLine>), String> {
     let key = list_key(src, "detail", &[("ids", id)]);
     if let Some(v) = detail_cache().get(&key) {
-        let lines = parse_play(&v.vod_play_from, &v.vod_play_url);
+        let lines = parse_play_checked(&v.vod_play_from, &v.vod_play_url)?;
         return Ok((v, lines));
     }
     let xml = src.format == SourceFormat::Xml
@@ -1162,15 +1248,25 @@ async fn fetch_detail(src: &Source, id: &str, require_lines: bool) -> Result<(Vo
             }
         };
         if let Some(v) = pick_detail(items, id) {
-            let lines = parse_play(&v.vod_play_from, &v.vod_play_url);
-            if !lines.is_empty() {
-                detail_cache().put(key, v.clone());
-                return Ok((v, lines));
+            match parse_play_checked(&v.vod_play_from, &v.vod_play_url) {
+                Ok(lines) if !lines.is_empty() => {
+                    detail_cache().put(key, v.clone());
+                    return Ok((v, lines));
+                }
+                Ok(lines) => matched = Some((v, lines)),
+                Err(e) => {
+                    if !errors.contains(&e) {
+                        errors.push(e);
+                    }
+                }
             }
-            matched = Some((v, lines));
         }
     }
     if let Some(m) = matched {
+        // A source with only non-m3u8 links is an explicit error, never a playable detail.
+        if errors.iter().any(|e| e == NO_M3U8) {
+            return Err(errors.join("；"));
+        }
         // Keep readable metadata even when the alternate playback endpoint failed.
         if require_lines && !errors.is_empty() {
             return Err(errors.join("；"));
@@ -1184,6 +1280,35 @@ async fn fetch_detail(src: &Source, id: &str, require_lines: bool) -> Result<(Vo
     })
 }
 
+/// Only http(s) URLs whose path ends with `.m3u8` (case-insensitive, query/fragment
+/// ignored) are kept: other media formats cannot be played by the player pipeline.
+fn is_m3u8_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.has_host()
+            && u.path().to_ascii_lowercase().ends_with(".m3u8")
+    })
+}
+
+fn has_http_episode(play: &str) -> bool {
+    play.split("$$$").any(|block| {
+        block.split('#').any(|seg| {
+            let (_, raw) = seg.split_once('$').unwrap_or(("", seg));
+            url::Url::parse(raw.trim())
+                .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        })
+    })
+}
+
+fn parse_play_checked(from: &str, play: &str) -> Result<Vec<PlayLine>, String> {
+    let lines = parse_play(from, play);
+    if lines.is_empty() && has_http_episode(play) {
+        Err(NO_M3U8.into())
+    } else {
+        Ok(lines)
+    }
+}
+
 /// 解析 mac cms 播放串：线路用 $$$ 分隔，剧集用 # 分隔，标题$地址
 pub fn parse_play(from: &str, play: &str) -> Vec<PlayLine> {
     // 保留空槽的下标，避免中间一条空线路把后面的名称错配给其他地址。
@@ -1194,7 +1319,7 @@ pub fn parse_play(from: &str, play: &str) -> Vec<PlayLine> {
         for seg in block.split('#') {
             let (label, raw) = seg.split_once('$').unwrap_or(("", seg));
             let url = raw.trim();
-            if !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
+            if !is_m3u8_url(url) {
                 continue;
             }
             let title = if label.trim().is_empty() {
@@ -1406,13 +1531,13 @@ mod interface_tests {
     fn audit_empty_lines_and_urls_do_not_shift_episodes() {
         let lines = parse_play(
             " A $$$B$$$ C ",
-            "第1集$ https://a.invalid/a #坏集$ $$$$$$第3集$https://c.invalid/c",
+            "第1集$ https://a.invalid/a.m3u8 #坏集$ $$$$$$第3集$https://c.invalid/c.m3u8",
         );
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].name, "A");
         assert_eq!(lines[1].name, "C");
         assert_eq!(lines[0].episodes.len(), 1);
-        assert_eq!(lines[0].episodes[0].url, "https://a.invalid/a");
+        assert_eq!(lines[0].episodes[0].url, "https://a.invalid/a.m3u8");
         assert!(parse_play("A", "#空集$ #").is_empty());
     }
 
@@ -1533,10 +1658,10 @@ mod tests {
         for status in ["HTTP 404 Not Found", "HTTP 403 Forbidden", "HTTP 429 Too Many Requests"] {
             assert!(!retryable_detail(status));
         }
-        let lines = parse_play("坏$$$有效", "第一集$暂无播放地址$$$第2集$https://example.invalid/v?sig=A%2BB");
+        let lines = parse_play("坏$$$有效", "第一集$暂无播放地址$$$第2集$https://example.invalid/v.m3u8?sig=A%2BB");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].name, "有效");
-        assert_eq!(lines[0].episodes[0].url, "https://example.invalid/v?sig=A%2BB");
+        assert_eq!(lines[0].episodes[0].url, "https://example.invalid/v.m3u8?sig=A%2BB");
         let body = ResponseBody::parse(SourceFormat::Json,
             r#"{"code":0,"msg":"服务维护","list":[]}"#.as_bytes().to_vec()).unwrap();
         assert!(parse_detail(&body).unwrap_err().contains("服务维护"));
@@ -1555,6 +1680,52 @@ mod tests {
         assert_eq!(pick_detail(items.clone(), "1").unwrap().vod_name, "甲");
         assert_eq!(pick_detail(items.clone(), "2").unwrap().vod_name, "乙");
         assert!(pick_detail(items, "3").is_none());
+    }
+
+    #[test]
+    fn only_m3u8_episode_urls_survive_filtering() {
+        let lines = parse_play(
+            "A$$$B$$$C",
+            "第1集$https://cdn.invalid/a.mp4#第2集$https://cdn.invalid/b.flv\
+             #第3集$https://cdn.invalid/c.mkv#第4集$https://cdn.invalid/d.webm\
+             #第5集$https://cdn.invalid/page.html#第6集$https://cdn.invalid/noext\
+             #第7集$/relative/index.m3u8#第8集$https://cdn.invalid/up.M3U8\
+             #第9集$https://cdn.invalid/ok.m3u8?token=x#第10集$https://cdn.invalid/frag.m3u8#t\
+             #第11集$第1集$https://cdn.invalid/double.m3u8\
+             $$$第1集$https://cdn.invalid/only.mp4$$$第1集$https://cdn.invalid/line.m3u8",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].name, "A");
+        assert_eq!(
+            lines[0]
+                .episodes
+                .iter()
+                .map(|e| e.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://cdn.invalid/up.M3U8",
+                "https://cdn.invalid/ok.m3u8?token=x",
+                "https://cdn.invalid/frag.m3u8",
+            ]
+        );
+        // Line B had only non-m3u8 links: dropped entirely; line C keeps its name slot.
+        assert_eq!(lines[1].name, "C");
+        assert_eq!(lines[1].episodes.len(), 1);
+        assert_eq!(lines[1].episodes[0].url, "https://cdn.invalid/line.m3u8");
+
+        assert!(parse_play("A", "第1集$https://cdn.invalid/a.mp4#第2集$https://cdn.invalid/b.flv").is_empty());
+        assert!(parse_play("A$$$B", "第1集$https://cdn.invalid/a.mp4$$$第1集$https://cdn.invalid/b.m3u8").len() == 1);
+    }
+
+    #[test]
+    fn non_m3u8_only_playlist_is_an_explicit_error() {
+        let err = parse_play_checked("A", "第1集$https://cdn.invalid/a.mp4").unwrap_err();
+        assert_eq!(err, "该源没有 m3u8 片源");
+        assert_eq!(parse_play_checked("A", "第1集$https://cdn.invalid/a.mp4").unwrap_err(), err);
+        assert!(parse_play_checked("A", "第1集$https://cdn.invalid/a.m3u8").is_ok());
+        // Placeholder/empty playlists keep the existing "no lines" semantics.
+        assert!(parse_play_checked("A", "第1集$暂无播放地址").unwrap().is_empty());
+        assert!(parse_play_checked("", "").unwrap().is_empty());
     }
 
     /// 源返回了这部片但没有任何播放地址：能匹配到条目、线路为空，

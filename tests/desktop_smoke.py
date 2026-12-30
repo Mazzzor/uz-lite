@@ -43,7 +43,8 @@ def make_hls(base):
                     '-i', str(base/'clip.webm'), '-an', '-c:v', 'libx264',
                     '-g', '20', '-sc_threshold', '0', '-bf', '0', '-pix_fmt', 'yuv420p',
                     '-movflags', '+frag_keyframe+empty_moov+default_base_moof', str(out)],
-                   check=True, timeout=30)
+                   check=True, timeout=30,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
     mp4 = out.read_bytes()
     offsets = []
     pos = 0
@@ -74,6 +75,61 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path.startswith('/adapt/'):
+            query = parse_qs(urlsplit(self.path).query)
+            ac = query.get('ac', [''])[0]
+            wd = query.get('wd', [''])[0]
+            ids = query.get('ids', [''])[0]
+            port = self.server.server_port
+            base_path = '/adapt/api.php/provide/vod'
+            from_path = '/adapt/api.php/provide/vod/from/testm3u8/at/xml/'
+            m3u8 = f'http://127.0.0.1:{port}/original/index.m3u8'
+            if path == base_path and (ac == 'list' or (ac == 'videolist' and not wd and not ids)):
+                items = [dict(vod_id=i, vod_name=n, type_name='电影')
+                         for i, n in [(1, '本地演示'), (2, '其他影片'), (3, '第三部')]]
+                data = json.dumps(dict(code=1, total=3, pagecount=1,
+                    **{'class': [dict(type_id=1, type_pid=0, type_name='电影')]}, list=items),
+                    ensure_ascii=False).encode()
+                ctype = 'application/json'
+            elif path == base_path and ac == 'videolist' and wd:
+                # Fake search: ignores wd and returns an unrelated full list.
+                items = [dict(vod_id=i, vod_name=n, type_name='电影')
+                         for i, n in [(11, '无关一'), (12, '无关二'), (13, '无关三')]]
+                data = json.dumps(dict(code=1, total=3, pagecount=1, list=items),
+                                  ensure_ascii=False).encode()
+                ctype = 'application/json'
+            elif path == base_path and ac in ('detail', 'videolist') and ids == '1':
+                item = dict(vod_id=1, vod_name='本地演示', type_name='电影',
+                            vod_play_from='testm3u8$$$bad',
+                            vod_play_url=f'第1集${m3u8}$$$第1集$http://127.0.0.1:{port}/other.mp4')
+                data = json.dumps(dict(code=1, list=[item]), ensure_ascii=False).encode()
+                ctype = 'application/json'
+            elif path == from_path and (ac == 'list' or (ac == 'videolist' and not wd and not ids)):
+                data = ("<rss><class><ty pid='0' id='1'>电影</ty></class>"
+                        "<list recordcount='1' pagecount='1'><video><id>1</id>"
+                        "<name>本地演示</name><type>电影</type></video></list></rss>").encode()
+                ctype = 'application/xml; charset=utf-8'
+            elif path == from_path and ac == 'videolist' and wd:
+                match = '本地演示' in wd or wd in '本地演示'
+                items = ("<video><id>1</id><name>本地演示</name><type>电影</type></video>"
+                         if match else "")
+                data = (f"<rss><list recordcount='{1 if match else 0}' pagecount='1'>"
+                        f"{items}</list></rss>").encode()
+                ctype = 'application/xml; charset=utf-8'
+            elif path == from_path and ac in ('detail', 'videolist') and ids == '1':
+                data = ("<rss><list><video><id>1</id><name>本地演示</name><type>电影</type>"
+                        f"<dl><dd flag='testm3u8'>第1集${m3u8}</dd></dl></video></list></rss>").encode()
+                ctype = 'application/xml; charset=utf-8'
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == '/line-test':
             query = parse_qs(urlsplit(self.path).query)
             action, case = query['ac'][0], query['ids'][0]
@@ -85,7 +141,7 @@ class Fixture(BaseHTTPRequestHandler):
                     (case == 'retry' and len(self.server.catalog_requests) == 1)):
                 self.send_error(503)
                 return
-            url = '第1集$http://127.0.0.1/test.mp4'
+            url = '第1集$http://127.0.0.1/test.m3u8'
             if case in ('mixed','empty') or (case == 'fallback' and action == 'detail'):
                 url = ''
             elif case == 'bad':
@@ -119,7 +175,7 @@ class Fixture(BaseHTTPRequestHandler):
             if fmt not in ('json','xml'):
                 self.send_error(400)
                 return
-            url = f'http://127.0.0.1:{self.server.server_port}/clip.webm?fmt={fmt}'
+            url = f'http://127.0.0.1:{self.server.server_port}/original/index.m3u8?fmt={fmt}'
             total = 1 if query.get('type_id') == ['7'] else 2
             if fmt == 'xml' and query.get('wd') == ['停搜']:
                 data = '暂不支持搜索'.encode()
@@ -177,7 +233,7 @@ class Fixture(BaseHTTPRequestHandler):
             txt = (EXE.parents[2]/'tests_data'/sample).read_text(encoding='utf-8')
             # Keep the original metadata and episode names, never access external media.
             txt = re.sub(r'<pic>.*?</pic>', '<pic></pic>', txt, flags=re.S)
-            txt = re.sub(r'https?://[^#<\]\s]+\.m3u8',f'http://127.0.0.1:{self.server.server_port}/clip.webm',txt)
+            txt = re.sub(r'https?://[^#<\]\s]+\.m3u8',f'http://127.0.0.1:{self.server.server_port}/original/index.m3u8',txt)
             data = txt.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/xml; charset=utf-8')
@@ -192,9 +248,7 @@ class Fixture(BaseHTTPRequestHandler):
                 self.send_header('Content-Range', f'bytes {start}-{len(data)-1}/{len(data)}')
             data = data[start:]
         else:
-            url = f'http://127.0.0.1:{self.server.server_port}/clip.webm'
-            if getattr(self.server, 'use_hls', False):
-                url = url.replace('/clip.webm','/original/index.m3u8')
+            url = f'http://127.0.0.1:{self.server.server_port}/original/index.m3u8'
             eps = '第1集$'+url+'?ep=1#第5集$'+url+'?ep=5'
             if getattr(self.server,'series',False):
                 eps = eps.replace('第5集','第2集').replace('?ep=5','?ep=2')
@@ -217,6 +271,7 @@ def launch(pw, base, test, *, empty=False):
         sock.bind(('127.0.0.1',0))
         port = sock.getsockname()[1]
     env = dict(os.environ, LOCALAPPDATA=str(base), APPDATA=str(base),
+               UZLITE_TEST_QUIET='1',
                WEBVIEW2_USER_DATA_FOLDER=str(base/'webview'),
                WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
                    f'--remote-debugging-port={port} '
@@ -236,7 +291,12 @@ def launch(pw, base, test, *, empty=False):
             assert proc.poll() is None, proc.returncode
             try:
                 with opener.open(endpoint+'/json/list',timeout=.4) as r:
-                    if any(t['type']=='page' and 'tauri.localhost' in t['url'] for t in json.load(r)):
+                    # The target appears with url=tauri.localhost while still about:blank
+                    # (title "about:blank"); wait for the document to commit before
+                    # attaching Playwright, otherwise its page stays at about:blank.
+                    if any(t['type']=='page' and 'tauri.localhost' in t['url']
+                           and t.get('title') not in ('', 'about:blank')
+                           for t in json.load(r)):
                         break
             except (OSError, BadStatusLine, json.JSONDecodeError):
                 # WebView 启动时端口可能已打开，但尚未返回完整的目标列表。
@@ -246,7 +306,7 @@ def launch(pw, base, test, *, empty=False):
             raise RuntimeError('No application WebView was found')
         browser = pw.chromium.connect_over_cdp(endpoint)
         # CDP may publish the target just before Playwright sees its navigation.
-        for _ in range(50):
+        for _ in range(200):
             p = next((p for ctx in browser.contexts for p in ctx.pages if 'tauri.localhost' in p.url), None)
             if p:
                 break
@@ -269,6 +329,8 @@ def launch(pw, base, test, *, empty=False):
             with (EXE.parents[2] / 'Cargo.toml').open('rb') as manifest:
                 expected = tomllib.load(manifest)['package']['version']
             assert p.evaluate("invoke('version')") == expected
+            # 离屏测试期间不弹任何原生确认/提示框（否则窗口会出现在用户屏幕上）。
+            p.evaluate("window.confirm = () => true; window.alert = () => {};")
             test(p)
             assert not errors, errors
         except Exception:
@@ -433,13 +495,19 @@ def autoplay(p, server, base):
     p.select_option('#p-line','1')
     p.wait_for_function("playback?.line==='B' && playback.started && !!segSession")
     old = p.evaluate("segSession")
+    start = time.monotonic()
+    # 播完到倒计时结束只有约 2.4s，先把“倒计时曾出现”挂在 MutationObserver 上，
+    # 避免机器负载高时 wait_for_selector 错过可见窗口而偶发超时。
     p.evaluate("""() => {
+        window.__upSeen = false;
+        const el = document.querySelector('#up-next');
+        new MutationObserver(() => { if (!el.hidden) window.__upSeen = true; })
+            .observe(el, {attributes: true, attributeFilter: ['hidden']});
         document.querySelector('#pl-speed-pop [data-s="1.5"]').click();
         PL.video.currentTime=PL.video.duration-0.65;
     }""")
-    p.wait_for_selector('#up-next')
-    assert '第2集' in p.inner_text('#up-next')
-    start = time.monotonic()
+    p.wait_for_function('window.__upSeen === true', timeout=5000)
+    assert '第2集' in (p.text_content('#up-next') or '')
     p.evaluate('library.ready()')
     assert p.evaluate("STATE.history[0].progress===1 && STATE.history[0].key.endsWith('第1集')")
     p.wait_for_function("id=>segSession && segSession!==id && playback?.started && PL.video.currentTime>0.15 && PL.video.videoWidth===320",arg=old,timeout=11000)
@@ -569,12 +637,58 @@ def clean_start(pw, base, api):
     print('PASS last source stays deleted after restart')
     path = base/'UZLite/state.json'
     path.write_bytes(b'{broken')
+    backup = path.with_name('state.json.bak')
+    if backup.exists():
+        backup.unlink()
     def broken(p):
         p.wait_for_selector('.storage-warning')
+        assert not p.locator('#restore-backup').count()
         verify_empty(p)
     launch(pw, base, broken, empty=True)
     assert path.read_bytes() == b'{broken'
-    print('PASS damaged settings stay protected without loading any default sources')
+    print('PASS damaged settings without backup stay protected without loading any default sources')
+
+    # 有备份的损坏：正常保存生成 state.json.bak，再写坏 state.json，启动后一键恢复
+    damaged = base.parent/'damaged-backup'
+    damaged.mkdir()
+    dpath = damaged/'UZLite/state.json'
+    dpath.parent.mkdir()
+    dsource = dict(name='demo',api=api,enabled=True)
+    dfav = dict(key='demo|42',source='demo',id='42',name='本地演示',pic='',remarks='',
+                ts=1,progress=0,line='')
+    drec = dict(key='demo|42|第5集',source='demo',id='42',name='本地演示',pic='',remarks='',
+                ts=1,progress=.5,line='')
+    dprefs = dict(speed=1,danmu=False,ad_filter=True,history=True,tv_mode=False,font_scale=1,
+                  block_classes=[])
+    dpath.write_text(json.dumps(dict(version=1,sources=[dsource],settings=dprefs,
+                                     history=[drec],favorites=[dfav],parses=[]),
+                                ensure_ascii=False),encoding='utf-8')
+    def seed_backup(p):
+        scale = p.evaluate("""async()=>{const s={...(await invoke('get_state')).settings,font_scale:1.1};
+            await invoke('set_settings',{s});
+            return (await invoke('get_state')).settings.font_scale}""")
+        assert scale == 1.1
+        assert not p.evaluate("invoke('storage_status')")['error']
+    launch(pw, damaged, seed_backup)
+    bak_path = dpath.with_name('state.json.bak')
+    assert bak_path.exists()
+    dpath.write_bytes(b'{broken-backup')
+    def recover(p):
+        p.wait_for_selector('.storage-warning #restore-backup')
+        assert '备份' in p.inner_text('.storage-warning')
+        p.once('dialog', lambda dialog: dialog.accept())
+        p.click('#restore-backup')
+        p.wait_for_selector('#grid .card:not(.skeleton)')
+        assert p.evaluate("STATE.sources.length===1 && STATE.sources[0].name==='demo'")
+        assert p.evaluate("STATE.favorites.length===1 && STATE.history.length===1")
+        assert p.evaluate("STATE.settings.font_scale===1")
+        assert not p.locator('.storage-warning').count()
+    launch(pw, damaged, recover, empty=True)
+    restored = json.loads(dpath.read_text(encoding='utf-8'))
+    assert restored['version']==1 and len(restored['sources'])==1 and len(restored['favorites'])==1
+    copies = list((damaged/'UZLite').glob('state.json.corrupt-*'))
+    assert len(copies)==1 and copies[0].read_bytes()==b'{broken-backup'
+    print('PASS damaged settings with backup: banner restore returns sources and favorites, corrupt copy kept')
 
 
 def mixed_audit(p, server):
@@ -641,7 +755,7 @@ def mixed_audit(p, server):
             catch(e) {return String(e)}
         }""", case)
         if expected == 'ok':
-            assert result[0]['episodes'][0]['url'] == 'http://127.0.0.1/test.mp4', result
+            assert result[0]['episodes'][0]['url'] == 'http://127.0.0.1/test.m3u8', result
         elif isinstance(expected, str):
             assert expected in result, result
         else:
@@ -653,6 +767,90 @@ def mixed_audit(p, server):
         print('PASS line check', case, actions)
 
 
+def library_backup(p, base):
+    exported = p.evaluate("invoke('export_library')")
+    data = json.loads(exported)
+    assert data['format'] == 'uzlite-library' and data['version'] == 1
+    assert data['exported_at'] > 0
+    assert data['state']['version'] == 1
+    assert len(data['state']['sources']) == 1 and len(data['state']['favorites']) == 1
+    assert len(data['state']['history']) == 1
+    assert data['state']['settings']['font_scale'] == 1
+    # Remove the favorite, then import a modified copy: favorite comes back,
+    # settings/parses follow the backup, and the previous state lands in .bak.
+    assert p.evaluate("""async key=>{await invoke('del_favorite',{key});
+        return (await invoke('get_state')).favorites.length}""", 'demo|42') == 0
+    data['state']['settings']['font_scale'] = 1.25
+    data['state']['parses'] = [dict(name='local', template='https://parse.invalid/?url={url}',
+                                    enabled=False, weight=0)]
+    text = json.dumps(data, ensure_ascii=False)
+    summary = p.evaluate("async text=>await invoke('import_library',{text})", text)
+    assert summary == dict(sources=1, parses=1, favorites=1, history=1), summary
+    state = p.evaluate("invoke('get_state')")
+    assert len(state['favorites']) == 1 and state['settings']['font_scale'] == 1.25
+    assert len(state['parses']) == 1
+    disk = json.loads((base/'UZLite/state.json').read_text(encoding='utf-8'))
+    assert disk['version'] == 1 and disk['settings']['font_scale'] == 1.25
+    assert len(disk['favorites']) == 1 and len(disk['parses']) == 1
+    bak = json.loads((base/'UZLite/state.json.bak').read_text(encoding='utf-8'))
+    assert len(bak['favorites']) == 0 and bak['settings']['font_scale'] == 1
+    # UI reflects the import and the settings page shows the data directory.
+    p.click('nav [data-nav=settings]')
+    p.wait_for_selector('#data-dir')
+    p.wait_for_function("t=>document.querySelector('#data-dir').textContent===t",
+                        arg=str(base/'UZLite'))
+    assert p.input_value('#font') == '1.25'
+    p.click('nav [data-nav=fav]')
+    p.wait_for_selector('#view .card:not(.skeleton)')
+    assert p.locator('#view .card').count() == 1
+    # An invalid backup is rejected and leaves disk bytes untouched.
+    before = (base/'UZLite/state.json').read_bytes()
+    err = p.evaluate("""async()=>{try{
+        await invoke('import_library',{text:'{"format":"uzlite-library","version":1}'});
+        return ''}catch(e){return String(e)}}""")
+    assert '备份' in err, err
+    assert (base/'UZLite/state.json').read_bytes() == before
+    print('PASS library backup: export, modify+import to disk/UI, .bak kept, bad import rejected')
+
+
+def adapt_flow(p, base, port):
+    base_url = f'http://127.0.0.1:{port}/adapt/api.php/provide/vod'
+    other_url = f'http://127.0.0.1:{port}/adapt/missing'
+    report = p.evaluate("async a=>await invoke('probe_source_urls',a)",
+                        {'api': base_url, 'format': 'auto'})
+    best = report['best']
+    assert best is not None, report
+    assert best['url'].endswith('/from/testm3u8/at/xml/'), best
+    assert best['format'] == 'xml' and best['search_supported'] is True and best['ok'], best
+    assert report['base'].endswith('/adapt/api.php/provide/vod')
+    base_cand = [c for c in report['candidates'] if c['url'] == base_url]
+    assert base_cand and base_cand[0]['ok'] and not base_cand[0]['search_supported'], base_cand
+    rep = p.evaluate("async()=>await invoke('adapt_source',{sourceName:'demo'})")
+    assert rep['updated'] is True and rep['search_supported'] is True, rep
+    assert rep['url'] == best['url'] and rep['format'] == 'xml', rep
+    state = p.evaluate("invoke('get_state')")
+    demo = next(s for s in state['sources'] if s['name'] == 'demo')
+    assert demo['api'] == best['url'] and demo['format'] == 'xml'
+    assert demo['label'] == '适配源' and demo['group'] == '主力' and demo['enabled'] is True
+    other = next(s for s in state['sources'] if s['name'] == 'other')
+    assert other['api'] == other_url and other['format'] == 'auto'
+    assert len(state['favorites']) == 1 and state['favorites'][0]['key'] == 'demo|1'
+    assert len(state['history']) == 1 and state['history'][0]['key'] == 'demo|1|第1集'
+    disk = json.loads((base/'UZLite/state.json').read_text(encoding='utf-8'))
+    assert next(s for s in disk['sources'] if s['name'] == 'demo')['api'] == best['url']
+    assert len(disk['favorites']) == 1 and len(disk['history']) == 1
+    rep2 = p.evaluate("async()=>await invoke('adapt_source',{sourceName:'demo'})")
+    assert rep2['updated'] is False and rep2['url'] == best['url'], rep2
+    dead = p.evaluate("async a=>await invoke('probe_source_urls',a)",
+                      {'api': other_url, 'format': 'auto'})
+    assert dead['best'] is None and dead['message'], dead
+    rep3 = p.evaluate("async()=>await invoke('adapt_source',{sourceName:'other'})")
+    assert rep3['updated'] is False and rep3['url'] == other_url, rep3
+    after = next(s for s in p.evaluate("invoke('get_state')")['sources'] if s['name'] == 'other')
+    assert after['api'] == other_url and after['format'] == 'auto'
+    print('PASS source adapt: probe picks search-capable /from/xml variant, adapt keeps linked data, no-op and failures untouched')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='uz-smoke-',ignore_cleanup_errors=True) as temp:
         base = Path(temp)
@@ -661,6 +859,8 @@ def main():
         with ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
             server.catalog_requests = []
             server.video = make_clip(base/'clip.webm')
+            server.hls = make_hls(base)
+            server.manifests, server.resolutions = [], []
             threading.Thread(target=server.serve_forever,daemon=True).start()
             source = dict(name='demo',api=f'http://127.0.0.1:{server.server_port}/cms',enabled=True)
             rec = dict(key='demo|42|第5集',source='demo',id='42',name='本地演示',pic='',remarks='',ts=1,progress=.55)
@@ -673,6 +873,28 @@ def main():
                     mixed.mkdir()
                     launch(pw,mixed,lambda p: mixed_audit(p,server),empty=True)
                     clean_start(pw,base/'clean',source['api'])
+                    adaptbase = base/'adapt'
+                    (adaptbase/'UZLite').mkdir(parents=True)
+                    other_api = f'http://127.0.0.1:{server.server_port}/adapt/missing'
+                    adapt_state = dict(version=1,sources=[
+                        dict(name='demo',api=f'http://127.0.0.1:{server.server_port}/adapt/api.php/provide/vod',
+                             format='auto',enabled=True,label='适配源',group='主力',weight=0),
+                        dict(name='other',api=other_api,format='auto',enabled=False,label='其他',
+                             group='备用',weight=1)],
+                        favorites=[dict(rec,key='demo|1',source='demo',id='1',progress=0,line='')],
+                        history=[dict(rec,key='demo|1|第1集',source='demo',id='1',progress=.4,line='')],
+                        settings=prefs,parses=[])
+                    (adaptbase/'UZLite/state.json').write_text(json.dumps(
+                        adapt_state,ensure_ascii=False),encoding='utf-8')
+                    launch(pw,adaptbase,lambda p: adapt_flow(p,adaptbase,server.server_port))
+                    libbase = base/'library'
+                    libbase.mkdir()
+                    (libbase/'UZLite').mkdir()
+                    fav = dict(rec,key='demo|42',progress=0,line='')
+                    (libbase/'UZLite/state.json').write_text(json.dumps(
+                        dict(version=1,sources=[source],settings=prefs,history=[rec],
+                             favorites=[fav],parses=[]),ensure_ascii=False),encoding='utf-8')
+                    launch(pw,libbase,lambda p: library_backup(p,libbase))
                     launch(pw,base,watch)
                     saved = json.loads(path.read_text(encoding='utf-8'))
                     assert len(saved['history'])==1
@@ -686,7 +908,6 @@ def main():
                     launch(pw,base,lambda p: xml_source(p,server.server_port))
                     saved = json.loads(path.read_text(encoding='utf-8'))
                     assert saved['sources'][1]['format'] == 'xml'
-                    server.hls = make_hls(base)
                     server.manifests, server.resolutions = [], []
                     server.bad, server.use_hls = False, True
                     parser = dict(name='local',enabled=True,weight=0,

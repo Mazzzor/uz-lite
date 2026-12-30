@@ -443,8 +443,11 @@ impl Default for Settings {
 
 /// 应用状态（序列化到本地 JSON，替代原版的 Isar+ObjectBox 双数据库）
 /// 默认不捆绑任何视频源、解析接口、影片或历史，已保存的配置按原值读取。
-#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct AppState {
+    /// 数据格式版本。旧文件缺少该字段时读作 0，由 store 迁移。
+    #[serde(default)]
+    pub version: u32,
     pub sources: Vec<Source>,
     pub favorites: Vec<Record>,
     pub history: Vec<Record>,
@@ -452,6 +455,19 @@ pub struct AppState {
     /// m3u8 解析接口列表（去广告代理）
     #[serde(default)]
     pub parses: Vec<ParseApi>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        AppState {
+            version: crate::store::STATE_VERSION,
+            sources: Vec::new(),
+            favorites: Vec::new(),
+            history: Vec::new(),
+            settings: Settings::default(),
+            parses: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,10 @@
 // 供集成测试/基准 bin 复用生产模块的库入口
+pub mod adapt;
 pub mod adfilter;
 pub mod cache;
 pub mod health;
 pub mod imgcache;
+pub mod instance;
 pub mod model;
 pub mod net;
 pub mod parse;

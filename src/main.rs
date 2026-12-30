@@ -20,6 +20,37 @@ fn storage_error() -> Option<String> {
 }
 
 #[tauri::command]
+fn storage_status() -> store::StorageStatus {
+    store::storage_status()
+}
+
+/// 从 state.json.bak 恢复：保留损坏副本、清除只读错误并刷新过滤与缓存
+#[tauri::command]
+fn restore_backup() -> Result<(), String> {
+    store::restore_backup()?;
+    let state = store::get_state();
+    apply_filter(&state.settings);
+    vod::invalidate_caches();
+    Ok(())
+}
+
+/// 导出个人片库备份（JSON 文本），读取错误状态下拒绝导出
+#[tauri::command]
+fn export_library() -> Result<String, String> {
+    store::export_library()
+}
+
+/// 导入个人片库备份：校验通过并写盘成功后才替换内存状态
+#[tauri::command]
+fn import_library(text: String) -> Result<store::ImportSummary, String> {
+    let summary = store::import_library(&text)?;
+    let state = store::get_state();
+    apply_filter(&state.settings);
+    vod::invalidate_caches();
+    Ok(summary)
+}
+
+#[tauri::command]
 fn set_sources(sources: Vec<Source>) -> Result<(), String> {
     store::set_sources(sources)?;
     vod::invalidate_caches();
@@ -236,6 +267,25 @@ fn export_tvbox() -> String {
     store::export_tvbox()
 }
 
+/// 探测同一基础地址的候选接口后缀，返回最佳候选（不写库）
+#[tauri::command]
+async fn probe_source_urls(
+    api: String,
+    format: String,
+) -> Result<uzlite::adapt::ProbeReport, String> {
+    uzlite::adapt::probe_source_urls(&api, &format).await
+}
+
+/// 对已存源探测并写回最佳接口地址与格式
+#[tauri::command]
+async fn adapt_source(source_name: String) -> Result<uzlite::adapt::AdaptReport, String> {
+    let report = uzlite::adapt::adapt_source(&source_name).await?;
+    if report.updated {
+        uzlite::vod::invalidate_caches();
+    }
+    Ok(report)
+}
+
 /// 按给定顺序重排源（前端拖拽排序后调用）
 #[tauri::command]
 fn reorder_sources(order: Vec<String>) -> Result<(), String> {
@@ -406,7 +456,31 @@ async fn bench() -> Vec<(String, i64)> {
     vod::bench(&state.sources).await
 }
 
+/// 静默测试模式显示窗口：用 SW_SHOWNOACTIVATE 让 WebView2 正常渲染，
+/// 但不把窗口激活为前台，避免抢走用户正在输入的焦点。
+#[cfg(windows)]
+fn show_quiet_window(w: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+    if let Ok(hwnd) = w.hwnd() {
+        unsafe {
+            ShowWindow(hwnd.0, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn show_quiet_window(w: &tauri::WebviewWindow) {
+    let _ = w.show();
+}
+
 fn main() {
+    // Single-instance guard before touching storage or any files. A second launch
+    // focuses the existing window (or tells the user) and exits with code 0.
+    let _instance = uzlite::instance::acquire(&store::data_dir());
+    if _instance.is_none() {
+        uzlite::instance::focus_existing();
+        return;
+    }
     // Network clients select their proxy explicitly; leave the process environment intact.
     uzlite::segfast::session::cleanup_stale();
     store::init();
@@ -415,6 +489,31 @@ fn main() {
 
     tauri::Builder::default()
         .setup(|app| {
+            // 窗口以隐藏状态创建（tauri.conf.json visible=false），在显示前完成就位。
+            // 自动化测试（UZLITE_TEST_QUIET=1）：先移到屏幕外、跳过任务栏并禁止激活，
+            // 然后才显示——WebView2 可以正常渲染，但屏幕上不会出现窗口，也不会抢焦点。
+            // 位置设置失败时不显示，宁可测试失败也不把窗口弹到用户屏幕上。
+            if let Some(w) = app.get_webview_window("main") {
+                if std::env::var("UZLITE_TEST_QUIET").is_ok_and(|v| v == "1") {
+                    let _ = w.set_skip_taskbar(true);
+                    let _ = w.set_focusable(false);
+                    let moved = w
+                        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                            -32000, -32000,
+                        )))
+                        .is_ok();
+                    // 显示前再核对一次实际位置：确认确实在屏幕外才显示。
+                    if moved
+                        && w
+                            .outer_position()
+                            .is_ok_and(|p| p.x <= -1000 && p.y <= -1000)
+                    {
+                        show_quiet_window(&w);
+                    }
+                } else {
+                    let _ = w.show();
+                }
+            }
             // 诊断模式：UZLITE_DIAG=1 时把 WebView 内真实状态回传到本地镜像日志
             if std::env::var("UZLITE_DIAG").is_ok() {
                 if let Some(w) = app.get_webview_window("main") {
@@ -458,6 +557,10 @@ fn main() {
             get_state,
             del_history,
             storage_error,
+            storage_status,
+            restore_backup,
+            export_library,
+            import_library,
             set_volume,
             set_auto_next,
             set_sources,
@@ -485,6 +588,8 @@ fn main() {
             net_probe,
             import_tvbox,
             export_tvbox,
+            probe_source_urls,
+            adapt_source,
             reorder_sources,
             hg::hg_request,
             test_source,

@@ -81,8 +81,10 @@ try {
     Write-Host "python: $python"
     Write-Host "ffmpeg: $ffmpeg"
 
-    foreach ($file in 'app.js','catalog.js','library.js','segfast.js','episodes.js') {
-        Check 'node' @('--check', "frontend/$file")
+    $jsFiles = Get-ChildItem -LiteralPath 'frontend/js' -Filter '*.js' |
+        Where-Object { $_.Name -ne 'hls.min.js' } | Sort-Object Name
+    foreach ($file in $jsFiles) {
+        Check 'node' @('--check', "frontend/js/$($file.Name)")
     }
     Check 'cargo' @('test','--offline','--locked')
     Check $python @('-B','tests/ux_flow.py')

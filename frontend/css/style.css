@@ -418,3 +418,28 @@ main{flex:1;padding:24px;max-width:1600px;width:100%;margin:0 auto}
 .upd-actions{display:flex;align-items:center;gap:10px}
 .upd-bar{height:6px;border-radius:4px;background:var(--line);overflow:hidden}
 .upd-bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s linear}
+.storage-warning{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.storage-warning button{margin-left:6px;padding:4px 10px;font-size:12px;border-radius:6px;border:1px solid #ffd8a8;background:#7a3b00;color:#fff;cursor:pointer}
+.storage-warning button:disabled{opacity:.6;cursor:not-allowed}
+.data-dir{font-size:12px;color:var(--sub);word-break:break-all;user-select:text;-webkit-user-select:text;max-width:62%;text-align:right}
+.backup-actions{display:flex;gap:8px;flex-wrap:wrap}
+
+/* 自适应：按钮、行与弹窗在窄宽度下换行收缩，不锁死宽度 */
+.setting-group h3>span{flex-wrap:wrap}
+.setting-row{flex-wrap:wrap;gap:8px 12px}
+.setting-row label{min-width:0}
+.page-title{flex-wrap:wrap;overflow-wrap:anywhere}
+.searchbar{flex-wrap:wrap}
+.searchbar input{min-width:0}
+.searchbar button{min-height:46px}
+.src-item{flex-wrap:wrap;gap:6px 8px}
+.src-main{flex:1 1 160px}
+.src-title{flex-wrap:wrap}
+.list-row .info h4{overflow-wrap:anywhere}
+.detail-actions{display:flex;gap:12px;flex-wrap:wrap}
+.source-editor{max-width:calc(100vw - 24px)}
+.source-editor .probe-row{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-top:10px}
+.probe-report{font-size:12px;color:var(--sub);line-height:1.6;overflow-wrap:anywhere;min-width:0;flex:1 1 200px}
+.probe-report:empty{display:none}
+.source-editor input,.source-editor select{max-width:100%;min-width:0}
+.source-editor footer{flex-wrap:wrap}

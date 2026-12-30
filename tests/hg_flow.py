@@ -57,7 +57,7 @@ def test(p,port):
         raw=json.dumps(dict(status=200,body=body)).encode()
         return dict(status=200,body=dict(req,type='result',ciphertext=encode(cipher('res').encrypt(nonce,raw,aad('res')))))
     p.expose_function('fixtureHG',exchange)
-    adapter = (Path(__file__).resolve().parents[1]/'frontend/hg.js').read_text(encoding='utf-8')
+    adapter = (Path(__file__).resolve().parents[1]/'frontend/js/hg.js').read_text(encoding='utf-8')
     adapter = adapter.replace("window.__TAURI_INTERNALS__.invoke(cmd,args)",
         "(cmd==='hg_request'?window.fixtureHG(args):window.__TAURI_INTERNALS__.invoke(cmd,args))")
     p.evaluate("()=>{const original=HG;{"+adapter+"\noriginal.dispatch=HG.dispatch;}}")
