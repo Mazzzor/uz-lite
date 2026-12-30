@@ -5,9 +5,10 @@ use crate::model::{Source, SourceFormat, VodView};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_CANDIDATES: usize = 14;
+const PROBE_BUDGET: Duration = Duration::from_secs(30);
 const CONTROLLED_QUERY: &[&str] = &["ac", "pg", "wd", "ids", "t", "type_id", "at"];
 
 static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
@@ -383,6 +384,26 @@ async fn probe_search_support(src: &Source, home: &[VodView]) -> (bool, String) 
     (false, "无匹配".into())
 }
 
+/// Network-layer failure (host unreachable, timeout, broken read). HTTP status or
+/// parse/format errors mean the host is reachable and other suffixes may work.
+pub(crate) fn is_network_error(error: &str) -> bool {
+    let parts: Vec<&str> = error
+        .split('；')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            *part == "读取响应失败"
+                || part.starts_with("网络错误")
+                || part.starts_with("连接超时")
+        })
+}
+
+fn over_budget(elapsed: Duration) -> bool {
+    elapsed >= PROBE_BUDGET
+}
+
 pub async fn probe_source_urls(api: &str, format: &str) -> Result<ProbeReport, String> {
     let format = parse_format(format)?;
     if is_hg_api(api) {
@@ -406,25 +427,39 @@ pub async fn probe_source_urls(api: &str, format: &str) -> Result<ProbeReport, S
     let mut known_lines = source_base.lines.clone();
     let mut detail_attempts = 0usize;
     let mut candidates: Vec<ProbeCandidate> = Vec::new();
+    let mut network_abort: Option<String> = None;
+    let mut budget_hit = false;
+    let probe_started = Instant::now();
 
     while let Some(spec) = queue.pop_front() {
         if candidates.len() >= MAX_CANDIDATES {
             break;
         }
+        if over_budget(probe_started.elapsed()) {
+            budget_hit = true;
+            break;
+        }
         let src = candidate_source(&spec, &probe_name);
         let started = Instant::now();
+        let mut abort_after = false;
         let candidate = match crate::vod::probe_list(&src).await {
-            Err(error) => ProbeCandidate {
-                url: spec.api,
-                format: format_name(spec.format).into(),
-                ok: false,
-                categories: 0,
-                videos: 0,
-                search_supported: false,
-                search_note: String::new(),
-                ms: started.elapsed().as_millis() as u64,
-                error,
-            },
+            Err(error) => {
+                if is_network_error(&error) {
+                    network_abort = Some(error.clone());
+                    abort_after = true;
+                }
+                ProbeCandidate {
+                    url: spec.api,
+                    format: format_name(spec.format).into(),
+                    ok: false,
+                    categories: 0,
+                    videos: 0,
+                    search_supported: false,
+                    search_note: String::new(),
+                    ms: started.elapsed().as_millis() as u64,
+                    error,
+                }
+            }
             Ok(list) => {
                 let (search_supported, search_note) = probe_search_support(&src, &list.items).await;
                 if !search_supported && detail_attempts < 2 {
@@ -463,7 +498,7 @@ pub async fn probe_source_urls(api: &str, format: &str) -> Result<ProbeReport, S
         };
         let done = candidate.ok && candidate.search_supported;
         candidates.push(candidate);
-        if done {
+        if done || abort_after {
             break;
         }
     }
@@ -474,7 +509,15 @@ pub async fn probe_source_urls(api: &str, format: &str) -> Result<ProbeReport, S
             format!("已找到支持搜索的最佳接口：{}（{}）", b.url, b.format.to_uppercase())
         }
         Some(b) => format!("该源不支持搜索，已选最佳列片接口：{}", b.url),
-        None => "所有候选接口都无法列出影片".into(),
+        None => {
+            let mut msg = "所有候选接口都无法列出影片".to_string();
+            if let Some(err) = &network_abort {
+                msg.push_str(&format!("：{err}"));
+            } else if budget_hit {
+                msg.push_str("（探测超时）");
+            }
+            msg
+        }
     };
     Ok(ProbeReport {
         base,
@@ -505,14 +548,7 @@ pub async fn adapt_source(name: &str) -> Result<AdaptReport, String> {
     }
     let report = probe_source_urls(&source.api, &current_format).await?;
     let Some(best) = report.best else {
-        return Ok(AdaptReport {
-            name: source.name,
-            url: source.api,
-            format: current_format,
-            updated: false,
-            search_supported: false,
-            message: report.message,
-        });
+        return Err(report.message);
     };
     let best_format = parse_format(&best.format).unwrap_or(SourceFormat::Auto);
     if source.api == best.url && source.format == best_format {
@@ -698,6 +734,48 @@ mod tests {
         assert!(!same_source_base(base, "https://other.example/api.php/provide/vod"));
         assert!(!same_source_base(base, "https://host.example/api.php/provide/vod2"));
         assert!(!same_source_base(base, "http://host.example/api.php/provide/vod"));
+    }
+
+    #[test]
+    fn network_errors_abort_but_reachable_errors_continue() {
+        assert!(is_network_error("网络错误：Connection refused"));
+        assert!(is_network_error("连接超时，请检查网络或稍后重试"));
+        assert!(is_network_error("读取响应失败"));
+        assert!(is_network_error("网络错误：a；连接超时，请检查网络或稍后重试"));
+        assert!(!is_network_error("HTTP 404"));
+        assert!(!is_network_error("HTTP 500"));
+        assert!(!is_network_error("未识别到 JSON 或 XML 视频列表"));
+        assert!(!is_network_error("已选 XML，实际返回 JSON，请检查地址或改为自动识别"));
+        assert!(!is_network_error("HTTP 500；连接超时，请检查网络或稍后重试"));
+        assert!(!is_network_error(""));
+        assert!(!over_budget(Duration::from_secs(29)));
+        assert!(over_budget(Duration::from_secs(30)));
+        assert!(over_budget(Duration::from_secs(31)));
+    }
+
+    #[tokio::test]
+    async fn unreachable_host_aborts_remaining_candidates_quickly() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let started = Instant::now();
+        let report = probe_source_urls(
+            &format!("http://127.0.0.1:{port}/api.php/provide/vod"),
+            "auto",
+        )
+        .await
+        .unwrap();
+        assert!(report.best.is_none());
+        assert_eq!(report.candidates.len(), 1, "{:?}", report.candidates);
+        assert!(report.message.contains("所有候选接口都无法列出影片"), "{}", report.message);
+        assert!(
+            report.message.contains("网络错误")
+                || report.message.contains("连接超时")
+                || report.message.contains("读取响应失败"),
+            "{}",
+            report.message
+        );
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
     #[test]

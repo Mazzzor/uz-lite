@@ -1,6 +1,6 @@
 // Bounded fan-out keeps a slow source from delaying the others. The consumer
 // owns the view's lifetime; navigation stops scheduling work for discarded views.
-async function streamCatalog(sources, request, current, receive) {
+async function streamCatalog(sources, request, current, receive, concurrency = 6) {
   const queue = sources.filter(s => s.enabled);
   let cursor = 0;
   let completed = 0;
@@ -17,7 +17,8 @@ async function streamCatalog(sources, request, current, receive) {
       receive(items, ++completed, queue.length, total);
     }
   }
-  await Promise.all(Array.from({length: Math.min(queue.length, 6)}, worker));
+  const limit = Math.max(1, Math.floor(Number(concurrency)) || 1);
+  await Promise.all(Array.from({length: Math.min(queue.length, limit)}, worker));
   return {total, failed};
 }
 
@@ -501,12 +502,18 @@ function renderSearch() {
     if (!kw) { results.replaceChildren(); return; }
     results.innerHTML = `<div class="page-title">搜索结果 <small role="status">正在搜索…</small></div>
       <div class="grid">${skeletonCards(4)}</div>`;
-    const {total,failed} = await streamCatalog(STATE.sources,
+    // 先剔除已知不支持搜索的源，再把全部可用源一起并发（不再受 6 worker 限制）。
+    const known = await invoke('search_unsupported').catch(() => []);
+    if (!current()) return;
+    const skip = Array.isArray(known) ? known : [];
+    const targets = STATE.sources.filter(s => s.enabled && !skip.includes(s.name));
+    const {total,failed} = await streamCatalog(targets,
       sourceName => invoke('search', {wd:kw, sourceName}), current,
-      appendCatalog($('.grid',results), $('small',results)));
+      appendCatalog($('.grid',results), $('small',results)), Math.max(targets.length, 1));
     if (!current()) return;
-    const unsupported = await invoke('search_unsupported').catch(() => []);
+    const discovered = await invoke('search_unsupported').catch(() => []);
     if (!current()) return;
+    const unsupported = [...new Set([...skip, ...(Array.isArray(discovered) ? discovered : [])])];
     const enabled = STATE.sources.filter(s => s.enabled && !unsupported.includes(s.name));
     if (!total) {
       const health = await invoke('source_health').catch(() => []);

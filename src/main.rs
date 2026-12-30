@@ -430,13 +430,25 @@ async fn classes(source_name: String) -> Result<Vec<VodClass>, String> {
     Ok(vod::live_classes(source).await)
 }
 
+/// 详情页只暴露实际可播放（经 m3u8 过滤）的线路名，与 play_lines 保持一致。
+fn with_available_lines(mut v: model::Vod, lines: &[PlayLine]) -> model::Vod {
+    v.vod_play_from = lines
+        .iter()
+        .map(|line| line.name.as_str())
+        .collect::<Vec<_>>()
+        .join("$$$");
+    v
+}
+
 #[tauri::command]
 async fn detail(source_name: String, id: String) -> Result<Option<model::Vod>, String> {
     let state = store::get_state();
     let Some(s) = state.sources.iter().find(|s| s.enabled && s.name == source_name) else {
         return Ok(None);
     };
-    vod::detail_checked(s, &id).await.map(|(v, _)| Some(v))
+    vod::detail_checked(s, &id)
+        .await
+        .map(|(v, lines)| Some(with_available_lines(v, &lines)))
 }
 
 /// 取播放线路。源不存在仍返回空数组（前端已先校验并给出提示），
@@ -667,6 +679,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_lines_only_count_filtered_m3u8_lines() {
+        let from = "A$$$B$$$C";
+        let play = "第1集$http://h.invalid/a.m3u8$$$第1集$http://h.invalid/b.mp4$$$第1集$http://h.invalid/c.m3u8";
+        let lines = vod::parse_play(from, play);
+        assert_eq!(lines.len(), 2);
+        let raw = model::Vod {
+            vod_play_from: from.into(),
+            vod_play_url: play.into(),
+            ..Default::default()
+        };
+        let trimmed = with_available_lines(raw, &lines);
+        assert_eq!(trimmed.vod_play_from, "A$$$C");
+        assert_eq!(
+            trimmed.vod_play_from.split("$$$").filter(|s| !s.is_empty()).count(),
+            lines.len()
+        );
+        let empty = with_available_lines(
+            model::Vod { vod_play_from: "A".into(), ..Default::default() },
+            &[],
+        );
+        assert_eq!(empty.vod_play_from, "");
+    }
 
     #[test]
     fn turning_off_filter_keeps_rules_but_shows_blocked_classes() {

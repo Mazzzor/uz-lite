@@ -544,35 +544,49 @@ async function renderSettings() {
   renderSrcList();
   renderParseList();
 
+  let adapting = false;
+  let adaptStop = false;
   $('#adapt-all').onclick = async () => {
     const btn = $('#adapt-all');
-    if (btn.disabled) return;
+    if (adapting) {
+      adaptStop = true;
+      btn.textContent = '正在停止…';
+      return;
+    }
     const names = srcList.filter(s => s.enabled).map(s => s.name);
     if (!names.length) { toast('没有启用的视频源'); return; }
-    btn.disabled = true;
-    const original = btn.textContent;
-    let updated = 0, best = 0, nosearch = 0, failed = 0;
+    adapting = true;
+    adaptStop = false;
+    let updated = 0, best = 0, failed = 0, nosearch = 0, processed = 0, stopped = false;
     try {
       for (let i = 0; i < names.length; i++) {
+        if (adaptStop) { stopped = true; break; }
         if (seq !== viewSeq) break;
-        btn.textContent = `适配中 ${i + 1}/${names.length}`;
+        btn.textContent = `适配中 ${i + 1}/${names.length} · 点击停止`;
         try {
           const rep = await invoke('adapt_source', { sourceName: names[i] });
           applyAdaptReport(names[i], rep);
           if (rep && rep.updated) updated++; else best++;
-          if (!(rep && (rep.search_supported || /HG/.test(rep.message || '')))) nosearch++;
+          if (rep && !rep.search_supported && !/HG/.test(rep.message || '')) nosearch++;
         } catch (err) {
           failed++;
         }
+        processed = i + 1;
       }
+      if (adaptStop) stopped = true;
     } finally {
-      btn.disabled = false;
-      btn.textContent = original;
+      adapting = false;
+      adaptStop = false;
+      if (seq === viewSeq) btn.textContent = '一键适配';
     }
     if (seq !== viewSeq) return;
     renderSrcList();
     sourceCount();
-    toast(`适配完成：更新 ${updated} / 已最佳 ${best} / 不支持搜索 ${nosearch} / 失败 ${failed}`);
+    if (stopped) {
+      toast(`已停止（已处理 ${processed}/${names.length}）：更新 ${updated} / 已最佳 ${best} / 失败 ${failed}（其中不支持搜索 ${nosearch}）`);
+    } else {
+      toast(`适配完成：更新 ${updated} / 已最佳 ${best} / 失败 ${failed}（其中不支持搜索 ${nosearch}）`);
+    }
   };
 
   $('#src-filter').oninput = e => { srcFilter = e.target.value; renderSrcList(); };
