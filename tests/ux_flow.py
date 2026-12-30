@@ -24,7 +24,10 @@ case "home":
  if(args?.sourceName==="slow")await new Promise(r=>window.releaseSlow=r);
  return state.sources.length?[{...item,source:args?.sourceName||'demo'}]:[];
 case "source_health":return [{name:"demo",last_ms:-1,last_error:"超时",fail:1}];
-case "search":if(args.wd=='AAA')await new Promise(r=>setTimeout(r,650));return [{...item,name:args.wd}];
+case "search":if(args.wd=='AAA')await new Promise(r=>setTimeout(r,650));
+ if(args.sourceName&&args.sourceName!=='demo')return [{...item,source:args.sourceName,name:args.wd+'·'+args.sourceName}];
+ return [{...item,source:args.sourceName||'demo',name:args.wd}];
+case "search_unsupported":return [];
 case "detail":if(!args.id)return null;return {vod_pic:'',vod_name:item.name,vod_play_from:"A$$$B",vod_content:"简介"};
 case "classes":return [{type_id:'1',type_name:'电影'}];
 case "browse":return {items:args.page==1?[item]:[],pagecount:0};
@@ -1602,6 +1605,223 @@ class Flows(unittest.TestCase):
             self.assert_no_overlap(["#pl-play", "#pl-mute", "#pl-speed-btn"], f"{ctx} player controls")
             self.click("#p-back")
             p.wait_for_selector("#player.hidden", state="attached")
+
+    # ---------- 分类页当前源搜索 ----------
+    def test_cat_source_search_scoped_and_back_restores_category(self):
+        self.js("""state.sources.push({name:'second',label:'第二源',enabled:true,api:'https://two.invalid'});
+            STATE.sources.push({...state.sources[1]});
+            window.route={
+              classes:({sourceName})=>sourceName==='second'
+                ? [{type_id:'s1',type_name:'剧集'},{type_id:'s2',type_name:'电影'}]
+                : [{type_id:'m1',type_name:'动作片'},{type_id:'m2',type_name:'喜剧片'}],
+              browse:(args)=>({items:[{...window.item,name:'分类-'+args.sourceName+'-'+args.typeId,source:args.sourceName}],pagecount:2}),
+              search:(args)=>[{...window.item,name:args.wd+'·'+args.sourceName,source:args.sourceName}],
+            }""")
+        self.nav("cat")
+        self.p.wait_for_selector("#cat-body .card:not(.skeleton)")
+        self.assertIn("测试源", self.p.get_attribute("#cat-kw", "placeholder"))
+        self.assertEqual(self.p.locator("#cat-search").count(), 1)
+        self.assertTrue(self.js("$('#cat-clear').hidden"))
+        self.p.fill("#cat-kw", "片名")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_selector("#cat-body .card:not(.skeleton)")
+        self.assertIn("片名·demo", self.p.inner_text("#cat-body"))
+        self.assertEqual(self.js("calls.filter(([c])=>c==='search').at(-1)[1]"),
+                         {"wd": "片名", "sourceName": "demo"})
+        summary = self.p.inner_text("#cat-body")
+        self.assertIn("测试源", summary)
+        self.assertIn("片名", summary)
+        self.assertIn("找到 1 部", summary)
+        self.assertEqual(self.p.locator("#cat-back").count(), 1)
+        self.assertEqual(self.p.locator("#pg-next").count(), 0)
+        self.p.click("#cat-back")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('分类-demo-m1')")
+        self.assertEqual(self.p.input_value("#cat-kw"), "")
+        self.assertTrue(self.js("$('#cat-clear').hidden"))
+        self.assertEqual(self.p.get_attribute("#cat-list button.active", "data-cid"), "m1")
+        self.p.select_option("#cat-src", "second")
+        self.p.wait_for_selector("#cat-list button")
+        self.assertIn("第二源", self.p.get_attribute("#cat-kw", "placeholder"))
+        self.p.fill("#cat-kw", "剧")
+        self.p.click("#cat-search")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('剧·second')")
+        self.assertEqual(self.js("calls.filter(([c])=>c==='search').at(-1)[1]"),
+                         {"wd": "剧", "sourceName": "second"})
+        self.assertIn("第二源", self.p.inner_text("#cat-body"))
+
+    def test_cat_search_empty_clear_escape_enter_and_ime(self):
+        self.nav("cat")
+        self.p.wait_for_selector("#cat-body .card:not(.skeleton)")
+        self.assertTrue(self.js("$('#cat-clear').hidden"))
+        self.p.fill("#cat-kw", "拼音")
+        self.assertFalse(self.js("$('#cat-clear').hidden"))
+        self.p.fill("#cat-kw", "")
+        self.assertTrue(self.js("$('#cat-clear').hidden"))
+        # IME composition Enter must not trigger a search.
+        self.p.fill("#cat-kw", "拼音")
+        self.js("$('#cat-kw').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}))")
+        self.assertFalse(self.js("calls.some(([c])=>c==='search')"))
+        self.p.fill("#cat-kw", "目标")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('目标')")
+        searches = self.js("calls.filter(([c])=>c==='search').length")
+        self.assertFalse(self.js("$('#cat-clear').hidden"))
+        self.p.click("#cat-clear")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('测试影片')")
+        self.assertEqual(self.p.input_value("#cat-kw"), "")
+        self.assertTrue(self.js("$('#cat-clear').hidden"))
+        # Esc clears and exits search.
+        self.p.fill("#cat-kw", "目标")
+        self.p.click("#cat-search")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('目标')")
+        self.p.press("#cat-kw", "Escape")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('测试影片')")
+        self.assertEqual(self.p.input_value("#cat-kw"), "")
+        self.assertTrue(self.js("$('#cat-clear').hidden"))
+        # Empty keyword never calls search; in search mode it exits back to category.
+        count = self.js("calls.filter(([c])=>c==='search').length")
+        self.p.fill("#cat-kw", "   ")
+        self.p.click("#cat-search")
+        self.p.wait_for_timeout(120)
+        self.assertEqual(self.js("calls.filter(([c])=>c==='search').length"), count)
+        self.p.fill("#cat-kw", "目标")
+        self.p.click("#cat-search")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('目标')")
+        before = self.js("calls.filter(([c])=>c==='search').length")
+        self.p.fill("#cat-kw", "")
+        self.p.click("#cat-search")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('测试影片')")
+        self.assertEqual(self.js("calls.filter(([c])=>c==='search').length"), before)
+
+    def test_cat_search_source_and_category_switch_and_stale_guard(self):
+        self.js("""state.sources.push({name:'second',label:'第二源',enabled:true,api:'https://two.invalid'});
+            STATE.sources.push({...state.sources[1]});
+            window.route={
+              classes:({sourceName})=>sourceName==='second'
+                ? [{type_id:'s1',type_name:'剧集'}]
+                : [{type_id:'m1',type_name:'动作片'},{type_id:'m2',type_name:'喜剧片'}],
+              browse:(args)=>({items:[{...window.item,name:'分类-'+args.sourceName+'-'+args.typeId,source:args.sourceName}],pagecount:1}),
+              search:(args)=>{
+                if(args.wd==='慢') return new Promise(r=>{window.releaseSlow=()=>r([{...window.item,name:'慢结果',source:args.sourceName}]);});
+                if(args.wd==='旧') return new Promise(r=>{window.releaseOld=()=>r([{...window.item,name:'旧结果',source:args.sourceName}]);});
+                return [{...window.item,name:args.wd+'·'+args.sourceName,source:args.sourceName}];
+              },
+            }""")
+        self.nav("cat")
+        self.p.wait_for_selector("#cat-body .card:not(.skeleton)")
+        # Clicking a category while a slow search is pending exits search and ignores the old result.
+        self.p.fill("#cat-kw", "慢")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_function("!!window.releaseSlow")
+        self.p.locator("#cat-list button", has_text="喜剧片").click()
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('分类-demo-m2')")
+        self.assertEqual(self.p.input_value("#cat-kw"), "")
+        self.js("releaseSlow()")
+        self.p.wait_for_timeout(150)
+        self.assertIn("分类-demo-m2", self.p.inner_text("#cat-body"))
+        self.assertNotIn("慢结果", self.p.inner_text("#cat-body"))
+        self.assertEqual(self.p.locator(".cat-search-head").count(), 0)
+        # Switching source exits search and resets placeholder/input.
+        self.p.fill("#cat-kw", "目标")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('目标·demo')")
+        self.p.select_option("#cat-src", "second")
+        self.p.wait_for_selector("#cat-list button")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('分类-second-s1')")
+        self.assertEqual(self.p.input_value("#cat-kw"), "")
+        self.assertEqual(self.p.locator(".cat-search-head").count(), 0)
+        self.assertIn("第二源", self.p.get_attribute("#cat-kw", "placeholder"))
+        # A newer search wins over an older pending search.
+        self.p.select_option("#cat-src", "demo")
+        self.p.wait_for_selector("#cat-list button")
+        self.p.fill("#cat-kw", "旧")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_function("!!window.releaseOld")
+        self.p.fill("#cat-kw", "新")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('新·demo')")
+        self.js("releaseOld()")
+        self.p.wait_for_timeout(120)
+        self.assertIn("新·demo", self.p.inner_text("#cat-body"))
+        self.assertNotIn("旧结果", self.p.inner_text("#cat-body"))
+
+    def test_cat_search_empty_unsupported_and_error_retry(self):
+        self.nav("cat")
+        self.p.wait_for_selector("#cat-body .card:not(.skeleton)")
+        # Empty result state.
+        self.js("window.route={search:()=>[]}")
+        self.p.fill("#cat-kw", "不存在")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_selector("#cat-body .cat-search-state")
+        state = self.p.inner_text("#cat-body")
+        self.assertIn("没有找到", state)
+        self.assertIn("不存在", state)
+        self.assertIn("测试源", state)
+        self.assertEqual(self.p.locator("#cat-back").count(), 1)
+        self.p.click("#cat-back")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('测试影片')")
+        # Source marked unsupported: notice appears and category browsing is restored.
+        self.js("window.searchCalls=0; window.route={search_unsupported:()=>['demo'],search:()=>{window.searchCalls++;return [];}}")
+        self.p.fill("#cat-kw", "任意")
+        self.p.press("#cat-kw", "Enter")
+        self.p.wait_for_selector("#cat-body .cat-notice")
+        self.assertIn("该源暂不支持搜索", self.p.inner_text("#cat-body .cat-notice"))
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('测试影片')")
+        self.assertEqual(self.js("window.searchCalls"), 0)
+        self.assertEqual(self.p.input_value("#cat-kw"), "")
+        # Rejected search shows an error with retry; retry succeeds.
+        self.js("""window.retryCount=0; window.route={search:(args)=>{
+            window.retryCount++;
+            if(window.retryCount===1) throw new Error('网络错误：超时');
+            return [{...window.item,name:'重试成功·'+args.sourceName,source:args.sourceName}];
+        }}""")
+        self.p.fill("#cat-kw", "重试")
+        self.p.click("#cat-search")
+        self.p.wait_for_selector("#cat-retry")
+        err = self.p.inner_text("#cat-body")
+        self.assertIn("搜索失败", err)
+        self.assertIn("网络错误：超时", err)
+        self.assertEqual(self.p.locator("#cat-back").count(), 1)
+        self.p.click("#cat-retry")
+        self.p.wait_for_function("document.querySelector('#cat-body .card')?.textContent.includes('重试成功·demo')")
+        self.assertEqual(self.js("window.retryCount"), 2)
+
+    def test_cat_search_responsive_matrix(self):
+        p = self.p
+        self.js("window.route={search:(args)=>args.wd==='无结果'?[]:[{...window.item,name:args.wd,source:args.sourceName}]}")
+        for w, h in [(480, 320), (640, 480), (900, 600), (1280, 800)]:
+            ctx = f"{w}x{h}"
+            p.set_viewport_size({"width": w, "height": h})
+            self.nav("cat")
+            p.wait_for_selector("#cat-body .card:not(.skeleton)")
+            p.wait_for_selector("#cat-list button")
+            self.assert_no_hscroll(f"{ctx} cat panel")
+            for sel in ["#cat-src", "#cat-kw", "#cat-search"]:
+                self.assert_button_ok(sel, f"{ctx} {sel}")
+            chips = p.locator("#cat-list button")
+            self.assertGreaterEqual(chips.count(), 1)
+            self.assert_button_ok("#cat-list button", f"{ctx} chip")
+            p.fill("#cat-kw", "片")
+            self.assert_button_ok("#cat-clear", f"{ctx} cat clear")
+            self.assert_no_overlap(["#cat-search", "#cat-clear"], f"{ctx} search buttons")
+            p.click("#cat-search")
+            p.wait_for_selector("#cat-body .card:not(.skeleton)")
+            self.assert_no_hscroll(f"{ctx} cat results")
+            self.assert_button_ok("#cat-back", f"{ctx} cat back")
+            self.assert_button_ok("#cat-search", f"{ctx} cat search result")
+            box = p.locator("#cat-body .card").first.bounding_box()
+            self.assertIsNotNone(box, f"{ctx}: cat result card missing")
+            self.assertGreaterEqual(box["x"], -1)
+            self.assertLessEqual(box["x"] + box["width"], w + 1)
+            p.click("#cat-back")
+            p.wait_for_selector("#cat-body .card:not(.skeleton)")
+            p.fill("#cat-kw", "无结果")
+            p.click("#cat-search")
+            p.wait_for_selector("#cat-body .cat-search-state")
+            self.assert_no_hscroll(f"{ctx} cat empty")
+            self.assert_button_ok("#cat-back", f"{ctx} cat empty back")
+            p.click("#cat-back")
+            p.wait_for_selector("#cat-body .card:not(.skeleton)")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

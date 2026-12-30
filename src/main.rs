@@ -459,17 +459,63 @@ async fn bench() -> Vec<(String, i64)> {
 /// 静默测试模式显示窗口：用 SW_SHOWNOACTIVATE 让 WebView2 正常渲染，
 /// 但不把窗口激活为前台，避免抢走用户正在输入的焦点。
 #[cfg(windows)]
-fn show_quiet_window(w: &tauri::WebviewWindow) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+fn quiet_foreground_before_window() -> Option<usize> {
+    if std::env::var("UZLITE_TEST_QUIET").is_ok_and(|v| v == "1") {
+        let hwnd = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if !hwnd.is_null() {
+            return Some(hwnd as usize);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn quiet_foreground_before_window() -> Option<usize> {
+    None
+}
+
+#[cfg(windows)]
+fn show_quiet_window(w: &tauri::WebviewWindow, previous: Option<usize>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, SW_SHOWNOACTIVATE,
+        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
     if let Ok(hwnd) = w.hwnd() {
+        let hwnd_addr = hwnd.0 as usize;
         unsafe {
+            // Apply WS_EX_NOACTIVATE synchronously before showing: tauri's
+            // set_focusable(false) is queued on the window thread and can race
+            // with this show, occasionally letting the off-screen window become
+            // the foreground window. Also mark it as a tool window for safety.
+            let ex = GetWindowLongPtrW(hwnd.0, GWL_EXSTYLE);
+            SetWindowLongPtrW(
+                hwnd.0,
+                GWL_EXSTYLE,
+                ex | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize,
+            );
             ShowWindow(hwnd.0, SW_SHOWNOACTIVATE);
+            if let Some(previous) = previous.filter(|&p| p != 0 && p != hwnd_addr) {
+                if GetForegroundWindow() as usize == hwnd_addr {
+                    SetForegroundWindow(previous as *mut _);
+                }
+                // Some systems still hand the foreground to a newly created
+                // window; keep restoring the user's previous window if that happens.
+                std::thread::spawn(move || {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while std::time::Instant::now() < end {
+                        if GetForegroundWindow() as usize == hwnd_addr {
+                            SetForegroundWindow(previous as *mut _);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                });
+            }
         }
     }
 }
 
 #[cfg(not(windows))]
-fn show_quiet_window(w: &tauri::WebviewWindow) {
+fn show_quiet_window(w: &tauri::WebviewWindow, _previous: Option<usize>) {
     let _ = w.show();
 }
 
@@ -487,16 +533,20 @@ fn main() {
     let state = store::get_state();
     apply_filter(&state.settings);
 
+    let quiet_previous = quiet_foreground_before_window();
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             // 窗口以隐藏状态创建（tauri.conf.json visible=false），在显示前完成就位。
             // 自动化测试（UZLITE_TEST_QUIET=1）：先移到屏幕外、跳过任务栏并禁止激活，
             // 然后才显示——WebView2 可以正常渲染，但屏幕上不会出现窗口，也不会抢焦点。
             // 位置设置失败时不显示，宁可测试失败也不把窗口弹到用户屏幕上。
             if let Some(w) = app.get_webview_window("main") {
                 if std::env::var("UZLITE_TEST_QUIET").is_ok_and(|v| v == "1") {
-                    let _ = w.set_skip_taskbar(true);
+                    // Set focusable(false) before skip_taskbar so the window-thread
+                    // style updates both keep WS_EX_NOACTIVATE (never a transient
+                    // focusable visible window that Windows could activate).
                     let _ = w.set_focusable(false);
+                    let _ = w.set_skip_taskbar(true);
                     let moved = w
                         .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
                             -32000, -32000,
@@ -508,7 +558,7 @@ fn main() {
                             .outer_position()
                             .is_ok_and(|p| p.x <= -1000 && p.y <= -1000)
                     {
-                        show_quiet_window(&w);
+                        show_quiet_window(&w, quiet_previous);
                     }
                 } else {
                     let _ = w.show();

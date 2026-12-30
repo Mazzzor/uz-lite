@@ -432,6 +432,25 @@ def xml_source(p, port):
     p.wait_for_selector('#cat-body [data-src=xgzy]')
     assert p.locator('#cat-list button').count() == 43
     assert p.locator('#cat-body [data-src=xgzy]').count() == 20
+    # Current-source search on the category page: scoped to xgzy, open detail, back to category.
+    assert 'xgzy' in p.get_attribute('#cat-kw', 'placeholder')
+    p.fill('#cat-kw', '废土')
+    p.press('#cat-kw', 'Enter')
+    p.wait_for_selector('#cat-body .card:not(.skeleton)')
+    assert p.locator('#cat-body .card').count() == 1
+    assert '废土黑作坊' in p.inner_text('#cat-body')
+    assert 'xgzy' in p.inner_text('#cat-body .cat-search-head')
+    assert p.locator('#pg-next').count() == 0
+    p.click('#cat-body .card')
+    p.wait_for_selector('#play-btn')
+    assert '废土黑作坊' in p.inner_text('#detail')
+    p.click('#detail-back')
+    p.wait_for_selector('#cat-back')
+    p.click('#cat-back')
+    p.wait_for_function("document.querySelectorAll('#cat-body [data-src=xgzy]').length===20")
+    assert p.locator('.cat-search-head').count() == 0
+    assert p.input_value('#cat-kw') == ''
+    assert p.locator('#cat-list button').count() == 43
     p.click('nav [data-nav=search]')
     p.fill('#kw','废土黑作坊')
     p.press('#kw','Enter')
